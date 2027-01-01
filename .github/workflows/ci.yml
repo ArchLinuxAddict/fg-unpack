@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -60,7 +60,7 @@ jobs:
           fi
 
       - name: Cache Blood toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.blood
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
@@ -116,7 +116,7 @@ jobs:
           [ "$missing_input_rc" -eq 1 ]
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fg-unpack-linux-x86_64
           path: fg-unpack
@@ -129,7 +129,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -156,7 +156,7 @@ jobs:
           fi
 
       - name: Cache Blood toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.blood
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
@@ -184,7 +184,7 @@ jobs:
           fi
 
       - name: Cache Android NDK ${{ env.ANDROID_NDK_VERSION }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/fg-unpack-ndk/${{ env.ANDROID_NDK_VERSION }}
           key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
@@ -347,7 +347,7 @@ jobs:
 
       - name: Upload Android arm64 binary
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fg-unpack-android-arm64
           path: dist/fg-unpack-android-arm64
