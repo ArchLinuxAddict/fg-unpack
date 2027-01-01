@@ -1,0 +1,124 @@
+name: Bug report
+description: Report a crash, wrong output, or unexpected behavior in fg-unpack
+title: '[Bug]: '
+labels: [bug]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please check that you are testing the latest `main` or release, and search existing issues first.
+
+        **Do not attach sensitive or private APKs, DEX files, signing keys, or account data.** Use a minimal reproducer that you have permission to share, or describe the input structure (protection layers, dex count, entry counts) instead of uploading the file.
+
+  - type: input
+    id: version
+    attributes:
+      label: fg-unpack version or commit
+      description: Release tag (for example `v0.1.0`) or the commit SHA you built from.
+      placeholder: v0.1.0 or commit SHA
+    validations:
+      required: true
+
+  - type: input
+    id: blood
+    attributes:
+      label: Blood version
+      description: Output of `blood --version`.
+      placeholder: blood 0.0.30 (#..., store vintage #...)
+    validations:
+      required: true
+
+  - type: input
+    id: clang
+    attributes:
+      label: Clang version
+      description: First line of `clang --version`.
+      placeholder: clang version 18.x.x
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and architecture
+      placeholder: Ubuntu 24.04 x86-64, macOS 15 arm64, ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: apkeditor
+    attributes:
+      label: APKEditor command used
+      description: The exact command that produced or protected the input APK.
+      render: bash
+      placeholder: APKEditor p -i input.apk -o output.apk
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: fg-unpack command and flags
+      description: The exact command you ran and the exit code.
+      render: bash
+      placeholder: ./fg-unpack -i output.apk -o unpacked --extract-dex dex-out
+    validations:
+      required: true
+
+  - type: textarea
+    id: input_stats
+    attributes:
+      label: Input APK/DEX statistics
+      description: |
+        Helpful details when you cannot share the file: APK size, DEX file count and dex-level, protection layers present (for example ManifestConfuser, TableConfuser, ZIP tampering), ZIP entry count, and whether the input is an APK or a raw DEX.
+      placeholder: APK size, dex count/level, protection layers, entry count, APK vs DEX
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Actual behavior
+      description: What happened, including the full error output or panic message.
+      placeholder: Exit code and output
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected fg-unpack to produce instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification output
+      description: |
+        Output of `make verify` (or `scripts/verify.sh`) and/or `blood check`, `blood lint`, `blood test` for your checkout, if you built from source.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Anything else that helps reproduce the issue, such as a minimal synthetic fixture or stack trace.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I have not attached sensitive, private, or third-party protected APKs, DEX files, or keys.
+          required: true
+        - label: I am using a build from this repository's `main` branch or a published release.
+          required: true

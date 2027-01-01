@@ -1,0 +1,723 @@
+namespace fgunpack
+
+@derive(Copy)
+pub struct ManifestStats {
+    pub changed: bool,
+    pub fake_chunks: u64,
+    pub fake_attributes: u64,
+}
+
+@derive(Copy)
+priv struct StringPool {
+    is_utf8: bool,
+    chunk_off: u64,
+    chunk_size: u64,
+    offsets_pos: u64,
+    strings_base: u64,
+    string_count: u64,
+}
+
+priv fn checked_u16(d: [u8], at: u64, limit: u64) -> u16 fails { Error } {
+    if at > d.len() || d.len() - at < 2 || at > limit || limit - at < 2 {
+        fail .Msg { text: "truncated axml structure" }
+    }
+    u16_le(d, at)
+}
+
+priv fn checked_u32(d: [u8], at: u64, limit: u64) -> u32 fails { Error } {
+    if at > d.len() || d.len() - at < 4 || at > limit || limit - at < 4 {
+        fail .Msg { text: "truncated axml structure" }
+    }
+    u32_le(d, at)
+}
+
+priv fn parse_string_pool(d: [u8], chunk_off: u64, chunk_size: u64) -> StringPool fails { Error } {
+    if chunk_off > d.len() || chunk_size > d.len() - chunk_off {
+        fail .Msg { text: "invalid string pool" }
+    }
+    let chunk_end = chunk_off + chunk_size
+    let header_size = checked_u16(d, chunk_off + 2, chunk_end)?.to_u64()
+    if header_size < 28 || header_size > chunk_size {
+        fail .Msg { text: "invalid string pool" }
+    }
+    let string_count = checked_u32(d, chunk_off + 8, chunk_end)?.to_u64()
+    let style_count = checked_u32(d, chunk_off + 12, chunk_end)?.to_u64()
+    let flags = checked_u32(d, chunk_off + 16, chunk_end)?.to_u64()
+    let strings_start = checked_u32(d, chunk_off + 20, chunk_end)?.to_u64()
+    let offsets_pos = chunk_off + header_size
+    if string_count * 4 > chunk_size - header_size {
+        fail .Msg { text: "invalid string pool" }
+    }
+    let string_offsets_end = header_size + string_count * 4
+    if style_count * 4 > chunk_size - string_offsets_end {
+        fail .Msg { text: "invalid string pool" }
+    }
+    let offsets_end = string_offsets_end + style_count * 4
+    if strings_start < offsets_end || strings_start > chunk_size {
+        fail .Msg { text: "invalid string pool" }
+    }
+    StringPool {
+        is_utf8: (flags & 0x100) != 0,
+        chunk_off: chunk_off,
+        chunk_size: chunk_size,
+        offsets_pos: offsets_pos,
+        strings_base: chunk_off + strings_start,
+        string_count: string_count,
+    }
+}
+
+priv fn scan_utf8_special(d: [u8], start: u64, len: u64) -> bool {
+    for i in start..(start + len) {
+        let b = d[i]
+        if b == 0x0a || b == 0x0d || b == 0x3c || b == 0x3e {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_utf16_special(d: [u8], start: u64, units: u64) -> bool {
+    for i in 0..units {
+        let at = start + i * 2
+        if d[at + 1] == 0 {
+            let b = d[at]
+            if b == 0x0a || b == 0x0d || b == 0x3c || b == 0x3e {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn string_is_fake(d: [u8], pool: StringPool, index: u64, limit: u64) -> bool fails { Error } {
+    if index >= pool.string_count {
+        fail .Msg { text: "invalid attribute name index" }
+    }
+    let chunk_end = pool.chunk_off + pool.chunk_size
+    let lim0 = if limit < chunk_end { limit } else { chunk_end }
+    let lim = if lim0 < d.len() { lim0 } else { d.len() }
+    let off_at = pool.offsets_pos + index * 4
+    let rel = checked_u32(d, off_at, lim)?.to_u64()
+    let str_off = pool.strings_base + rel
+    if str_off >= lim {
+        fail .Msg { text: "string offset out of range" }
+    }
+    if pool.is_utf8 {
+        let pos = str_off
+        let v0 = d[pos].to_u64()
+        pos += 1
+        if (v0 & 0x80) != 0 {
+            if pos >= lim {
+                fail .Msg { text: "truncated utf8 string" }
+            }
+            pos += 1
+            if pos >= lim {
+                fail .Msg { text: "truncated utf8 string" }
+            }
+            let u0 = d[pos].to_u64()
+            pos += 1
+            if (u0 & 0x80) != 0 {
+                if pos >= lim {
+                    fail .Msg { text: "truncated utf8 string" }
+                }
+                let u1 = d[pos].to_u64()
+                pos += 1
+                let n = ((u0 & 0x7f) << 8) | u1
+                if pos > lim || n > lim - pos {
+                    fail .Msg { text: "truncated utf8 string" }
+                }
+                if scan_utf8_special(d, pos, n) {
+                    return true
+                }
+                return false
+            }
+            if pos > lim || u0 > lim - pos {
+                fail .Msg { text: "truncated utf8 string" }
+            }
+            if scan_utf8_special(d, pos, u0) {
+                return true
+            }
+            return false
+        }
+        if pos >= lim {
+            fail .Msg { text: "truncated utf8 string" }
+        }
+        let u0 = d[pos].to_u64()
+        pos += 1
+        if (u0 & 0x80) != 0 {
+            if pos >= lim {
+                fail .Msg { text: "truncated utf8 string" }
+            }
+            let u1 = d[pos].to_u64()
+            pos += 1
+            let n = ((u0 & 0x7f) << 8) | u1
+            if pos > lim || n > lim - pos {
+                fail .Msg { text: "truncated utf8 string" }
+            }
+            if scan_utf8_special(d, pos, n) {
+                return true
+            }
+            return false
+        }
+        if pos > lim || u0 > lim - pos {
+            fail .Msg { text: "truncated utf8 string" }
+        }
+        if scan_utf8_special(d, pos, u0) {
+            return true
+        }
+        return false
+    }
+    let v = checked_u16(d, str_off, lim)?.to_u64()
+    let mut_pos = str_off + 2
+    let length: u64 = 0
+    if (v & 0x8000) != 0 {
+        let v2 = checked_u16(d, mut_pos, lim)?.to_u64()
+        mut_pos += 2
+        length = ((v & 0x7fff) << 16) | v2
+    } else {
+        length = v
+    }
+    if mut_pos > lim || length * 2 > lim - mut_pos {
+        fail .Msg { text: "truncated utf16 string" }
+    }
+    scan_utf16_special(d, mut_pos, length)
+}
+
+priv fn rebuild_start_element(
+    d: [u8],
+    chunk_off: u64,
+    chunk_size: u64,
+    pool: StringPool,
+) -> (bool, u64, Vec<u8>) fails { Error } {
+    if chunk_size < 36 {
+        fail .Msg { text: "invalid start element chunk" }
+    }
+    let chunk_end = chunk_off + chunk_size
+    let ns = checked_u32(d, chunk_off + 16, chunk_end)?
+    let name = checked_u32(d, chunk_off + 20, chunk_end)?
+    let attribute_start = checked_u16(d, chunk_off + 24, chunk_end)?.to_u64()
+    let attribute_size = checked_u16(d, chunk_off + 26, chunk_end)?.to_u64()
+    let attribute_count = checked_u16(d, chunk_off + 28, chunk_end)?.to_u64()
+    let id_index = checked_u16(d, chunk_off + 30, chunk_end)?
+    let class_index = checked_u16(d, chunk_off + 32, chunk_end)?
+    let style_index = checked_u16(d, chunk_off + 34, chunk_end)?
+    if attribute_size < 20 || attribute_start < 20 || attribute_start > chunk_size - 16 {
+        fail .Msg { text: "invalid start element attributes" }
+    }
+    let attrs_base = chunk_off + 16 + attribute_start
+    if attribute_count > 0 {
+        let last_end = attrs_base + (attribute_count - 1) * attribute_size + 20
+        if last_end > chunk_end {
+            fail .Msg { text: "start element attributes out of range" }
+        }
+    }
+    let kept = std.bytes.Bytes.with_capacity(attribute_count * 20)
+    let kept_count: u64 = 0
+    let dropped: u64 = 0
+    let remap_id: u16 = 0
+    let remap_class: u16 = 0
+    let remap_style: u16 = 0
+    let pool_end = pool.chunk_off + pool.chunk_size
+    for i in 0..attribute_count {
+        let base = attrs_base + i * attribute_size
+        if base > chunk_end || chunk_end - base < 20 {
+            fail .Msg { text: "truncated attribute" }
+        }
+        let attr_name_idx = u32_le(d, base + 4).to_u64()
+        if string_is_fake(d, pool, attr_name_idx, pool_end)? {
+            dropped += 1
+        } else {
+            kept.push_bytes(d[base..base + 20])
+            kept_count += 1
+            let new_index = kept_count.to_u16()
+            let old_index = i + 1
+            if old_index == id_index.to_u64() {
+                remap_id = new_index
+            }
+            if old_index == class_index.to_u64() {
+                remap_class = new_index
+            }
+            if old_index == style_index.to_u64() {
+                remap_style = new_index
+            }
+        }
+    }
+    let new_size = 36 + kept_count * 20
+    let changed = dropped > 0
+        || attribute_start != 20
+        || attribute_size != 20
+        || new_size != chunk_size
+        || remap_id != id_index
+        || remap_class != class_index
+        || remap_style != style_index
+    if !changed {
+        let none: Vec<u8> = []
+        return (false, dropped, none)
+    }
+    let out = std.bytes.Bytes.with_capacity(new_size)
+    out.push_u16_le(0x0102)
+    out.push_u16_le(16)
+    out.push_u32_le(new_size.to_u32())
+    out.push_bytes(d[chunk_off + 8..chunk_off + 16])
+    out.push_u32_le(ns)
+    out.push_u32_le(name)
+    out.push_u16_le(20)
+    out.push_u16_le(20)
+    out.push_u16_le(kept_count.to_u16())
+    out.push_u16_le(remap_id)
+    out.push_u16_le(remap_class)
+    out.push_u16_le(remap_style)
+    out.push_bytes(kept.view_of())
+    (true, dropped, out.into_vec())
+}
+
+pub fn sanitize_manifest(data: [u8]) -> (Vec<u8>, ManifestStats) fails { Error } {
+    if data.len() < 8 {
+        return (
+            copy_vec(data),
+            ManifestStats { changed: false, fake_chunks: 0, fake_attributes: 0 },
+        )
+    }
+    let xml_type = u16_le(data, 0)
+    let xml_header_size = u16_le(data, 2).to_u64()
+    let xml_size = u32_le(data, 4).to_u64()
+    if xml_type != 0x0003 || xml_header_size < 8 {
+        return (
+            copy_vec(data),
+            ManifestStats { changed: false, fake_chunks: 0, fake_attributes: 0 },
+        )
+    }
+    if xml_header_size > data.len() {
+        fail .Msg { text: "invalid xml header size" }
+    }
+    if xml_size > data.len() {
+        fail .Msg { text: "truncated manifest" }
+    }
+    let limit: u64 = if xml_size != 0 && xml_size < data.len() { xml_size } else { data.len() }
+    if xml_header_size > limit {
+        fail .Msg { text: "invalid xml header size" }
+    }
+    let chunks = std.bytes.Bytes.with_capacity(data.len())
+    let pos = xml_header_size
+    let pool = StringPool {
+        is_utf8: false,
+        chunk_off: 0,
+        chunk_size: 0,
+        offsets_pos: 0,
+        strings_base: 0,
+        string_count: 0,
+    }
+    let have_pool = false
+    let fake_chunks: u64 = 0
+    let fake_attributes: u64 = 0
+    let changed = false
+    let namespace_depth: u64 = 0
+    while pos + 8 <= limit {
+        let ctype = checked_u16(data, pos, limit)?
+        let hsize = checked_u16(data, pos + 2, limit)?.to_u64()
+        let csize = checked_u32(data, pos + 4, limit)?.to_u64()
+        if csize < 8 || csize > limit - pos {
+            fail .Msg { text: "invalid manifest chunk" }
+        }
+        let chunk_end = pos + csize
+        if ctype == 0x0001 {
+            if !have_pool {
+                pool = parse_string_pool(data, pos, csize)?
+                have_pool = true
+            }
+            chunks.push_bytes(data[pos..chunk_end])
+        } else if ctype == 0x0180 || ctype == 0x0104 {
+            chunks.push_bytes(data[pos..chunk_end])
+        } else if ctype == 0x0100 {
+            if hsize != 16 || csize != 24 {
+                fail .Msg { text: "invalid start namespace chunk" }
+            }
+            namespace_depth += 1
+            chunks.push_bytes(data[pos..chunk_end])
+        } else if ctype == 0x0101 {
+            if namespace_depth == 0 || hsize != 16 || csize != 24 {
+                fake_chunks += 1
+                changed = true
+            } else {
+                namespace_depth -= 1
+                chunks.push_bytes(data[pos..chunk_end])
+            }
+        } else if ctype == 0x0102 {
+            if !have_pool {
+                fail .Msg { text: "start element before string pool" }
+            }
+            if hsize != 16 || csize < 36 {
+                fail .Msg { text: "invalid start element chunk" }
+            }
+            let (was_changed, dropped, rebuilt) = rebuild_start_element(data, pos, csize, pool)?
+            fake_attributes += dropped
+            if was_changed {
+                chunks.push_bytes(rebuilt)
+                changed = true
+            } else {
+                chunks.push_bytes(data[pos..chunk_end])
+            }
+        } else if ctype == 0x0103 {
+            if hsize != 16 || csize != 24 {
+                fail .Msg { text: "invalid end element chunk" }
+            }
+            chunks.push_bytes(data[pos..chunk_end])
+        } else {
+            fake_chunks += 1
+            changed = true
+        }
+        pos += csize
+    }
+    if pos < limit {
+        fail .Msg { text: "trailing bytes in manifest" }
+    }
+    let stats = ManifestStats {
+        changed: changed,
+        fake_chunks: fake_chunks,
+        fake_attributes: fake_attributes,
+    }
+    if !changed {
+        return (copy_vec(data), stats)
+    }
+    let new_size = xml_header_size + chunks.len()
+    let out = std.bytes.Bytes.with_capacity(new_size)
+    out.push_u16_le(0x0003)
+    out.push_u16_le(xml_header_size.to_u16())
+    out.push_u32_le(new_size.to_u32())
+    if xml_header_size > 8 {
+        out.push_bytes(data[8..xml_header_size])
+    }
+    out.push_bytes(chunks.view_of())
+    (out.into_vec(), stats)
+}
+
+priv fn test_manifest(with_fakes: bool) -> Vec<u8> {
+    let sp = std.bytes.Bytes.with_capacity(64)
+    sp.push_u16_le(0x0001)
+    sp.push_u16_le(28)
+    sp.push_u32_le(47)
+    sp.push_u32_le(2)
+    sp.push_u32_le(0)
+    sp.push_u32_le(0x100)
+    sp.push_u32_le(36)
+    sp.push_u32_le(0)
+    sp.push_u32_le(0)
+    sp.push_u32_le(6)
+    sp.push_bytes(b"\x04\x04name")
+    sp.push_bytes(b"\x03\x03x\x0ay")
+
+    let fake8 = std.bytes.Bytes.with_capacity(8)
+    fake8.push_u16_le(0x0200)
+    fake8.push_u16_le(8)
+    fake8.push_u32_le(8)
+
+    let fake24 = std.bytes.Bytes.with_capacity(24)
+    fake24.push_u16_le(0x0101)
+    fake24.push_u16_le(16)
+    fake24.push_u32_le(24)
+    for _ in 0..16 {
+        fake24.push_byte(0)
+    }
+
+    let count: u16 = if with_fakes { 2 } else { 1 }
+    let se_size: u64 = 36 + count.to_u64() * 20
+    let se = std.bytes.Bytes.with_capacity(se_size)
+    se.push_u16_le(0x0102)
+    se.push_u16_le(16)
+    se.push_u32_le(se_size.to_u32())
+    se.push_u32_le(1)
+    se.push_u32_le(0xffffffff)
+    se.push_u32_le(0xffffffff)
+    se.push_u32_le(0)
+    se.push_u16_le(20)
+    se.push_u16_le(20)
+    se.push_u16_le(count)
+    se.push_u16_le(0)
+    se.push_u16_le(0)
+    se.push_u16_le(0)
+    se.push_u32_le(0xffffffff)
+    se.push_u32_le(0)
+    se.push_u32_le(0xffffffff)
+    se.push_u16_le(8)
+    se.push_byte(0)
+    se.push_byte(0x10)
+    se.push_u32_le(42)
+    if with_fakes {
+        se.push_u32_le(0xffffffff)
+        se.push_u32_le(1)
+        se.push_u32_le(0xffffffff)
+        se.push_u16_le(8)
+        se.push_byte(0)
+        se.push_byte(0x10)
+        se.push_u32_le(7)
+    }
+
+    let end = std.bytes.Bytes.with_capacity(24)
+    end.push_u16_le(0x0103)
+    end.push_u16_le(16)
+    end.push_u32_le(24)
+    for _ in 0..16 {
+        end.push_byte(0)
+    }
+
+    let total: u64 = 8 + sp.len() + se.len() + end.len()
+        + (if with_fakes { fake8.len() + fake24.len() } else { 0 })
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u16_le(0x0003)
+    out.push_u16_le(8)
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(sp.view_of())
+    if with_fakes {
+        out.push_bytes(fake8.view_of())
+        out.push_bytes(fake24.view_of())
+    }
+    out.push_bytes(se.view_of())
+    out.push_bytes(end.view_of())
+    out.into_vec()
+}
+
+priv fn test_manifest_indexed(
+    fake_first: bool,
+    id_index: u16,
+    class_index: u16,
+    style_index: u16,
+) -> Vec<u8> {
+    let sp = std.bytes.Bytes.with_capacity(64)
+    sp.push_u16_le(0x0001)
+    sp.push_u16_le(28)
+    sp.push_u32_le(47)
+    sp.push_u32_le(2)
+    sp.push_u32_le(0)
+    sp.push_u32_le(0x100)
+    sp.push_u32_le(36)
+    sp.push_u32_le(0)
+    sp.push_u32_le(0)
+    sp.push_u32_le(6)
+    sp.push_bytes(b"\x04\x04name")
+    sp.push_bytes(b"\x03\x03x\x0ay")
+
+    let se_size: u64 = 36 + 2 * 20
+    let se = std.bytes.Bytes.with_capacity(se_size)
+    se.push_u16_le(0x0102)
+    se.push_u16_le(16)
+    se.push_u32_le(se_size.to_u32())
+    se.push_u32_le(1)
+    se.push_u32_le(0xffffffff)
+    se.push_u32_le(0xffffffff)
+    se.push_u32_le(0)
+    se.push_u16_le(20)
+    se.push_u16_le(20)
+    se.push_u16_le(2)
+    se.push_u16_le(id_index)
+    se.push_u16_le(class_index)
+    se.push_u16_le(style_index)
+    if fake_first {
+        se.push_u32_le(0xffffffff)
+        se.push_u32_le(1)
+        se.push_u32_le(0xffffffff)
+        se.push_u16_le(8)
+        se.push_byte(0)
+        se.push_byte(0x10)
+        se.push_u32_le(7)
+        se.push_u32_le(0xffffffff)
+        se.push_u32_le(0)
+        se.push_u32_le(0xffffffff)
+        se.push_u16_le(8)
+        se.push_byte(0)
+        se.push_byte(0x10)
+        se.push_u32_le(42)
+    } else {
+        se.push_u32_le(0xffffffff)
+        se.push_u32_le(0)
+        se.push_u32_le(0xffffffff)
+        se.push_u16_le(8)
+        se.push_byte(0)
+        se.push_byte(0x10)
+        se.push_u32_le(42)
+        se.push_u32_le(0xffffffff)
+        se.push_u32_le(1)
+        se.push_u32_le(0xffffffff)
+        se.push_u16_le(8)
+        se.push_byte(0)
+        se.push_byte(0x10)
+        se.push_u32_le(7)
+    }
+
+    let end = std.bytes.Bytes.with_capacity(24)
+    end.push_u16_le(0x0103)
+    end.push_u16_le(16)
+    end.push_u32_le(24)
+    for _ in 0..16 {
+        end.push_byte(0)
+    }
+
+    let total: u64 = 8 + sp.len() + se.len() + end.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u16_le(0x0003)
+    out.push_u16_le(8)
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(sp.view_of())
+    out.push_bytes(se.view_of())
+    out.push_bytes(end.view_of())
+    out.into_vec()
+}
+
+test "axml non-manifest unchanged" {
+    let input = b"not axml"
+    let (out, stats) = sanitize_manifest(input)?
+    assert !stats.changed
+    assert stats.fake_chunks == 0
+    assert stats.fake_attributes == 0
+    assert std.bytes.eq(out, input)
+    let short = b"\x03\x00"
+    let (out2, stats2) = sanitize_manifest(short)?
+    assert !stats2.changed
+    assert std.bytes.eq(out2, short)
+}
+
+test "axml clean manifest unchanged" {
+    let input = test_manifest(false)
+    let (out, stats) = sanitize_manifest(input)?
+    assert !stats.changed
+    assert stats.fake_chunks == 0
+    assert stats.fake_attributes == 0
+    assert out.len() == input.len()
+    assert std.bytes.eq(out, input)
+}
+
+test "axml drops fake chunks and attributes" {
+    let input = test_manifest(true)
+    let (out, stats) = sanitize_manifest(input)?
+    assert stats.changed
+    assert stats.fake_chunks == 2
+    assert stats.fake_attributes == 1
+    assert out.len() == 135
+    assert u32_le(out, 4) == 135
+    let se_off = 8 + 47
+    assert u16_le(out, se_off) == 0x0102
+    assert u32_le(out, se_off + 4).to_u64() == 56
+    assert u16_le(out, se_off + 24).to_u64() == 20
+    assert u16_le(out, se_off + 26).to_u64() == 20
+    assert u16_le(out, se_off + 28).to_u64() == 1
+    assert u32_le(out, se_off + 36 + 4) == 0
+}
+
+test "axml malformed structures fail" {
+    let truncated = b"\x03\x00\x08\x00\x10\x00\x00\x00\x00\x02\x08\x00\x64\x00\x00\x00"
+    let r = try sanitize_manifest(truncated)
+    assert r.is_err()
+    let trailing = b"\x03\x00\x08\x00\x0c\x00\x00\x00\x01"
+    let r2 = try sanitize_manifest(trailing)
+    assert r2.is_err()
+    let no_pool = b"\x03\x00\x08\x00\x38\x00\x00\x00\x02\x01\x10\x00\x24\x00\x00\x00\xa2\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let r3 = try sanitize_manifest(no_pool)
+    assert r3.is_err()
+}
+
+test "axml utf8 string pool repairs fake data" {
+    let input = test_manifest(true)
+    let (out, stats) = sanitize_manifest(input)?
+    assert stats.changed
+    assert stats.fake_chunks == 2
+    assert stats.fake_attributes == 1
+    assert out.len() == 135
+    let se_off = 8 + 47
+    assert u16_le(out, se_off) == 0x0102
+    assert u16_le(out, se_off + 28) == 1
+}
+
+test "axml string pool header too small fails" {
+    let input = test_manifest(true)
+    input[10] = 24
+    let r = try sanitize_manifest(input)
+    assert r.is_err()
+    let input2 = test_manifest(true)
+    input2[10] = 0
+    let r2 = try sanitize_manifest(input2)
+    assert r2.is_err()
+}
+
+test "axml string pool strings start out of chunk fails" {
+    let input = test_manifest(true)
+    input[29] = 0x80
+    let r = try sanitize_manifest(input)
+    assert r.is_err()
+}
+
+test "axml string bytes bounded within pool chunk" {
+    let input = test_manifest(true)
+    input[51] = 20
+    let r = try sanitize_manifest(input)
+    assert r.is_err()
+}
+
+test "axml malformed start element fails" {
+    let bad_hsize = test_manifest(false)
+    bad_hsize[57] = 20
+    let r1 = try sanitize_manifest(bad_hsize)
+    assert r1.is_err()
+    let bad_csize = test_manifest(false)
+    bad_csize[59] = 32
+    let r2 = try sanitize_manifest(bad_csize)
+    assert r2.is_err()
+    let bad_attr = test_manifest(false)
+    bad_attr[79] = 0xff
+    bad_attr[80] = 0xff
+    let r3 = try sanitize_manifest(bad_attr)
+    assert r3.is_err()
+}
+
+test "axml remaps attribute indices after dropping fakes" {
+    let input = test_manifest_indexed(true, 2, 0, 3)
+    let (out, stats) = sanitize_manifest(input)?
+    assert stats.changed
+    assert stats.fake_attributes == 1
+    let se_off = 8 + 47
+    let count = u16_le(out, se_off + 28).to_u64()
+    assert count == 1
+    assert u16_le(out, se_off + 30).to_u64() == 1
+    assert u16_le(out, se_off + 32) == 0
+    assert u16_le(out, se_off + 34) == 0
+    assert u16_le(out, se_off + 30).to_u64() <= count
+    assert u32_le(out, se_off + 36 + 4) == 0
+    assert u32_le(out, se_off + 36 + 16) == 42
+
+    let input2 = test_manifest_indexed(true, 1, 2, 3)
+    let (out2, stats2) = sanitize_manifest(input2)?
+    assert stats2.fake_attributes == 1
+    let se2 = 8 + 47
+    assert u16_le(out2, se2 + 28).to_u64() == 1
+    assert u16_le(out2, se2 + 30) == 0
+    assert u16_le(out2, se2 + 32).to_u64() == 1
+    assert u16_le(out2, se2 + 34) == 0
+    assert u16_le(out2, se2 + 32).to_u64() <= u16_le(out2, se2 + 28).to_u64()
+
+    let oob = test_manifest(false)
+    oob[8 + 47 + 30] = 2
+    let (out3, stats3) = sanitize_manifest(oob)?
+    assert stats3.changed
+    assert stats3.fake_attributes == 0
+    assert u16_le(out3, 8 + 47 + 30) == 0
+}
+
+test "axml rejects truncated root header" {
+    let huge_hs = test_manifest(false)
+    huge_hs[2] = 0xff
+    huge_hs[3] = 0xff
+    let r = try sanitize_manifest(huge_hs)
+    assert r.is_err()
+    let huge_size = test_manifest(false)
+    huge_size[4] = 0xff
+    huge_size[5] = 0xff
+    huge_size[6] = 0xff
+    huge_size[7] = 0xff
+    let r2 = try sanitize_manifest(huge_size)
+    assert r2.is_err()
+}
+
+test "axml rejects invalid attribute name index" {
+    let input = test_manifest(false)
+    input[8 + 47 + 36 + 4] = 5
+    let r = try sanitize_manifest(input)
+    assert r.is_err()
+}

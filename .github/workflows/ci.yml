@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.30
+  # Pinned to the Blood v0.0.30 release commit; update together with BLOOD_VERSION.
+  BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh
+
+jobs:
+  test:
+    name: Check, test & build (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Shell syntax check
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+
+      - name: Ensure Clang 16+
+        shell: bash
+        run: |
+          set -euo pipefail
+          need_install=1
+          if command -v clang >/dev/null 2>&1; then
+            clang_major="$(clang -dumpversion | cut -d. -f1)"
+            if [ "${clang_major:-0}" -ge 16 ] 2>/dev/null; then
+              need_install=0
+            fi
+          fi
+          if [ "$need_install" -eq 1 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version | head -n 1
+          clang_major="$(clang -dumpversion | cut -d. -f1)"
+          if [ "${clang_major:-0}" -lt 16 ] 2>/dev/null; then
+            echo "::error::Clang 16+ is required, found ${clang_major:-unknown}"
+            exit 1
+          fi
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="$(mktemp "${RUNNER_TEMP:-/tmp}/blood-install.XXXXXX.sh")"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "${BLOOD_INSTALLER_URL}" \
+            -o "$installer"
+          sh "$installer" --version "${BLOOD_VERSION}"
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+
+      - name: Show and verify Blood version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_output="$(blood --version)"
+          echo "$version_output"
+          if [[ "$version_output" != *"${BLOOD_VERSION}"* ]]; then
+            echo "::error::Expected Blood ${BLOOD_VERSION}, got: ${version_output}"
+            exit 1
+          fi
+
+      - name: Typecheck
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build release binary
+        run: blood build fgunpack.main --release -o fg-unpack
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./fg-unpack --help >/dev/null
+          set +e
+          ./fg-unpack >/dev/null 2>&1
+          no_args_rc=$?
+          ./fg-unpack -i "${RUNNER_TEMP:-/tmp}/fg-unpack-nonexistent.apk" -o "${RUNNER_TEMP:-/tmp}/fg-unpack-out" >/dev/null 2>&1
+          missing_input_rc=$?
+          set -e
+          echo "no-args exit: ${no_args_rc} (expected 2)"
+          echo "missing-input exit: ${missing_input_rc} (expected 1)"
+          [ "$no_args_rc" -eq 2 ]
+          [ "$missing_input_rc" -eq 1 ]
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fg-unpack-linux-x86_64
+          path: fg-unpack
+          if-no-files-found: error
+          retention-days: 7

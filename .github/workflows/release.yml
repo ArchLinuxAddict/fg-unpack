@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and publish (for example v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: 0.0.30
+  # Pinned to the Blood v0.0.30 release commit; update together with BLOOD_VERSION.
+  BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate tag and package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAG}" ]]; then
+            echo "::error::Release tag is empty" >&2
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::Release tag '${TAG}' must match vX.Y.Z or vX.Y.Z-<prerelease>" >&2
+            exit 1
+          fi
+          pkg_version="$(awk -F'"' '/^[[:space:]]*version[[:space:]]*:/ { print $2; exit }' package.blood)"
+          if [[ -z "${pkg_version}" ]]; then
+            echo "::error::Could not read version from package.blood" >&2
+            exit 1
+          fi
+          tag_version="${TAG#v}"
+          base_version="${tag_version%%-*}"
+          if [[ "${base_version}" != "${pkg_version}" ]]; then
+            echo "::error::Tag ${TAG} implies version ${base_version}, but package.blood declares ${pkg_version}" >&2
+            exit 1
+          fi
+          echo "Validated release tag ${TAG} against package.blood version ${pkg_version}"
+
+      - name: Ensure Clang 16+
+        shell: bash
+        run: |
+          set -euo pipefail
+          need_install=1
+          if command -v clang >/dev/null 2>&1; then
+            clang_major="$(clang -dumpversion | cut -d. -f1)"
+            if [ "${clang_major:-0}" -ge 16 ] 2>/dev/null; then
+              need_install=0
+            fi
+          fi
+          if [ "$need_install" -eq 1 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version | head -n 1
+          clang_major="$(clang -dumpversion | cut -d. -f1)"
+          if [ "${clang_major:-0}" -lt 16 ] 2>/dev/null; then
+            echo "::error::Clang 16+ is required, found ${clang_major:-unknown}"
+            exit 1
+          fi
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="$(mktemp "${RUNNER_TEMP:-/tmp}/blood-install.XXXXXX.sh")"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "${BLOOD_INSTALLER_URL}" \
+            -o "$installer"
+          sh "$installer" --version "${BLOOD_VERSION}"
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+
+      - name: Show and verify Blood version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_output="$(blood --version)"
+          echo "$version_output"
+          if [[ "$version_output" != *"${BLOOD_VERSION}"* ]]; then
+            echo "::error::Expected Blood ${BLOOD_VERSION}, got: ${version_output}"
+            exit 1
+          fi
+
+      - name: Typecheck
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build fgunpack.main --release -o dist/fg-unpack-linux-x86_64
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/fg-unpack-linux-x86_64"
+          "$bin" --help >/dev/null
+          set +e
+          "$bin" >/dev/null 2>&1
+          no_args_rc=$?
+          "$bin" -i "${RUNNER_TEMP:-/tmp}/fg-unpack-nonexistent.apk" -o "${RUNNER_TEMP:-/tmp}/fg-unpack-out" >/dev/null 2>&1
+          missing_input_rc=$?
+          set -e
+          echo "no-args exit: ${no_args_rc} (expected 2)"
+          echo "missing-input exit: ${missing_input_rc} (expected 1)"
+          [ "$no_args_rc" -eq 2 ]
+          [ "$missing_input_rc" -eq 1 ]
+
+      - name: Package checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum fg-unpack-linux-x86_64 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fg-unpack-release
+          path: |
+            dist/fg-unpack-linux-x86_64
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download workflow artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: fg-unpack-release
+          path: dist
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAG}" ]]; then
+            echo "::error::Release tag is empty" >&2
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::Release tag '${TAG}' must match vX.Y.Z or vX.Y.Z-<prerelease>" >&2
+            exit 1
+          fi
+          assets=(dist/fg-unpack-linux-x86_64 dist/SHA256SUMS.txt)
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "::error::Missing release asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets with --clobber"
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            args=(--title "$TAG" --generate-notes)
+            if [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" "${assets[@]}" "${args[@]}"
+          fi

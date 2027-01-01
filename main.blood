@@ -1,0 +1,564 @@
+namespace fgunpack
+
+priv const USAGE: str = "fg-unpack - standalone unpacker for APKEditor p -dex-level 1\n\nusage: fg-unpack -i <input.apk|input.dex> -o <output>\n\noptions:\n  --keep-meta        keep META-INF signature files\n  --extract-dex DIR  also write fixed dex files into DIR\n  --no-manifest-fix  skip ManifestConfuser repair\n  --no-res-fix       skip TableConfuser type-name repair\n  -h, --help         show this help\n"
+
+// Caps on inflated payload sizes. A DEX is limited to 256 MiB (real
+// multidex APKs are far smaller); AndroidManifest.xml gets 32 MiB for
+// very large manifests; resources.arsc gets 128 MiB for big resource
+// tables. Anything above these bounds is treated as a decompression bomb.
+priv const MAX_DEX_OUT: u64 = 268435456
+priv const MAX_MANIFEST_OUT: u64 = 33554432
+priv const MAX_ARSC_OUT: u64 = 134217728
+
+priv fn outln(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn bytes_contains(d: [u8], pat: [u8]) -> bool {
+    if pat.len() == 0 || d.len() < pat.len() {
+        return false
+    }
+    for i in 0..(d.len() - pat.len() + 1) {
+        if bytes_eq(d, i, pat) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn comment_has_zip_eocd(comment: [u8]) -> bool {
+    bytes_contains(comment, b"PK\x05\x06")
+        || bytes_contains(comment, b"PK\x06\x06")
+        || bytes_contains(comment, b"PK\x06\x07")
+}
+
+priv fn inflate_entry(compressed: [u8], method: u16, max_out: u64) -> Option<Vec<u8>> {
+    if method == 0 {
+        if compressed.len() > max_out {
+            .None
+        } else {
+            .Some(copy_vec(compressed))
+        }
+    } else if method == 8 {
+        try {
+            .Some(std.compress.deflate.inflate_raw(compressed, max_out)?)
+        } catch {
+            std.compress.deflate.Error.Malformed
+                | std.compress.deflate.Error.Truncated
+                | std.compress.deflate.Error.OutputTooLarge
+                | std.compress.deflate.Error.ChecksumMismatch
+                | std.compress.deflate.Error.BlockLimit
+                | std.compress.deflate.Error.UnsupportedDictionary => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn inflate_entry_warned(
+    data: [u8],
+    name: str,
+    method: u16,
+    csize: u64,
+    usize: u64,
+    data_off: u64,
+    max_out: u64,
+) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    if method != 0 && method != 8 {
+        std.sys.Stdio.eprintln("warning: $name: skipped (unsupported compression method $method)")
+        return .None
+    }
+    if usize > max_out {
+        std.sys.Stdio.eprintln("warning: $name: skipped (declared size $usize exceeds cap $max_out)")
+        return .None
+    }
+    let raw_opt = inflate_entry(data[data_off..data_off + csize], method, max_out)
+    if raw_opt is .None {
+        if method == 0 {
+            std.sys.Stdio.eprintln("warning: $name: skipped (stored size $csize exceeds cap $max_out)")
+        } else {
+            std.sys.Stdio.eprintln("warning: $name: skipped (inflate failed or exceeded cap $max_out)")
+        }
+    }
+    raw_opt
+}
+
+priv fn is_binary_xml(data: [u8]) -> bool {
+    data.len() >= 8 && u16_le(data, 0) == 0x0003 && u16_le(data, 2).to_u64() >= 8
+}
+
+priv fn safe_root_dex_name(name: str) -> bool {
+    if name.is_empty()
+        || !name.ends_with(".dex")
+        || name.contains("/")
+        || name.contains("\\")
+        || name.contains("..")
+    {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let allowed = (b >= 0x41 && b <= 0x5a)
+            || (b >= 0x61 && b <= 0x7a)
+            || (b >= 0x30 && b <= 0x39)
+            || b == 0x2e
+            || b == 0x5f
+            || b == 0x2d
+        if !allowed {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_stripped_meta_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.starts_with("meta-inf/")
+        && (lower.ends_with(".rsa")
+            || lower.ends_with(".dsa")
+            || lower.ends_with(".ec")
+            || lower.ends_with(".sf")
+            || lower.ends_with(".mf"))
+}
+
+priv fn ensure_dir_recursive(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        return
+    }
+    if std.sys.Fs.exists(path)? {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind != .Dir && st.kind != .Symlink {
+            fail std.sys.IoError { kind: .NotDir, path: path.clone() }
+        }
+        return
+    }
+    let absolute = path.byte(0) == 47
+    let built = std.bytes.Bytes.with_capacity(path.len())
+    let start: u64 = if absolute { 1 } else { 0 }
+    let i = start
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == 47 {
+            if i > start {
+                if built.len() > 0 || absolute {
+                    built.push_byte(47)
+                }
+                built.push_bytes(path[start..i])
+                let cur = std.text.from_utf8_lossy(built.view_of())
+                if std.sys.Fs.exists(cur)? {
+                    let st = std.sys.Fs.lstat(cur)?
+                    if st.kind != .Dir && st.kind != .Symlink {
+                        fail std.sys.IoError { kind: .NotDir, path: cur }
+                    }
+                } else {
+                    std.sys.Fs.create_dir(cur)?
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+priv fn extract_out_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn process_dex_input(output: str, mut data: Vec<u8>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { Error, std.sys.IoError } {
+    let r = patch_dex_owned(mut data)?
+    let fixed = r.0
+    let st = r.1
+    outln("checked=${st.methods_checked} patched_methods=${st.methods_patched} payloads_neutralized=${st.payloads_neutralized} -> $output")?
+    std.sys.Fs.write_atomic(output, fixed)?
+    0
+}
+
+priv fn run() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { Error, std.sys.IoError } {
+    let args = std.os.args()
+    let input = ""
+    let output = ""
+    let extract_dir = ""
+    let extract_requested = false
+    let keep_meta = false
+    let no_manifest = false
+    let no_res = false
+    let i: u64 = 0
+    let bad_args = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-i" || a == "--input" {
+            if i + 1 >= args.len() {
+                bad_args = true
+                i = args.len()
+            } else {
+                input = args[i + 1].clone()
+                i += 2
+            }
+        } else if a == "-o" || a == "--output" {
+            if i + 1 >= args.len() {
+                bad_args = true
+                i = args.len()
+            } else {
+                output = args[i + 1].clone()
+                i += 2
+            }
+        } else if a == "--extract-dex" {
+            if i + 1 >= args.len() {
+                bad_args = true
+                i = args.len()
+            } else {
+                extract_requested = true
+                extract_dir = args[i + 1].clone()
+                i += 2
+            }
+        } else if a == "--keep-meta" {
+            keep_meta = true
+            i += 1
+        } else if a == "--no-manifest-fix" {
+            no_manifest = true
+            i += 1
+        } else if a == "--no-res-fix" {
+            no_res = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("error: unknown argument: $a")
+            std.sys.Stdio.write_out(USAGE)?
+            return 2
+        }
+    }
+    if bad_args
+        || input.is_empty()
+        || output.is_empty()
+        || (extract_requested && extract_dir.is_empty())
+    {
+        std.sys.Stdio.write_out(USAGE)?
+        return 2
+    }
+
+    let data = std.sys.Fs.read(input)?
+    if data.len() >= 4 && bytes_eq(data, 0, DEX_MAGIC) {
+        return process_dex_input(output, mut data)?
+    }
+
+    let parsed = parse_zip(data)?
+    let entries = parsed.0
+    let comment = parsed.1
+    let strip_meta = !keep_meta
+    let fix_manifest = !no_manifest
+    let fix_res = !no_res
+
+    let methods_checked: u64 = 0
+    let methods_patched: u64 = 0
+    let payloads_fixed: u64 = 0
+    let encrypted: u64 = 0
+    let stripped_meta: u64 = 0
+    let extracted: Vec<(str, Vec<u8>)> = []
+
+    for ent in mut entries {
+        if (ent.flags & 1) != 0 {
+            encrypted += 1
+        }
+        if strip_meta && is_stripped_meta_name(ent.name) {
+            stripped_meta += 1
+        }
+        if safe_root_dex_name(ent.name) {
+            let raw_opt = inflate_entry_warned(
+                data,
+                ent.name,
+                ent.method,
+                ent.csize,
+                ent.usize,
+                ent.data_off,
+                MAX_DEX_OUT,
+            )
+            if raw_opt is .Some(raw) {
+                if raw.len() >= 4 && bytes_eq(raw, 0, DEX_MAGIC) {
+                    let r = patch_dex_owned(mut raw)?
+                    let fixed = r.0
+                    let st = r.1
+                    methods_checked += st.methods_checked
+                    methods_patched += st.methods_patched
+                    payloads_fixed += st.payloads_neutralized
+                    if st.payloads_neutralized == 0 {
+                        outln("${ent.name}: checked=${st.methods_checked} patched_methods=${st.methods_patched} payloads_neutralized=0 (clean)")?
+                    } else {
+                        outln("${ent.name}: checked=${st.methods_checked} patched_methods=${st.methods_patched} payloads_neutralized=${st.payloads_neutralized}")?
+                    }
+                    if st.payloads_neutralized > 0 {
+                        if extract_requested {
+                            extracted.push((ent.name.clone(), fixed.clone()))
+                        }
+                        ent.replacement = .Some(fixed)
+                    } else if extract_requested {
+                        extracted.push((ent.name.clone(), fixed))
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("warning: ${ent.name}: skipped (not a DEX file)")
+                }
+            }
+        } else if ent.name.ends_with(".dex") {
+            std.sys.Stdio.eprintln("warning: skipped unsafe dex entry name")
+        }
+
+        if fix_manifest && ent.name == "AndroidManifest.xml" {
+            let raw_opt = inflate_entry_warned(
+                data,
+                ent.name,
+                ent.method,
+                ent.csize,
+                ent.usize,
+                ent.data_off,
+                MAX_MANIFEST_OUT,
+            )
+            if raw_opt is .Some(raw) {
+                if !is_binary_xml(raw) {
+                    std.sys.Stdio.eprintln("warning: AndroidManifest.xml is not binary XML; left unchanged")
+                } else {
+                    let repaired: Option<(Vec<u8>, ManifestStats)> = try {
+                        .Some(sanitize_manifest(raw)?)
+                    } catch {
+                        Error.Msg { .. } => .None,
+                    }
+                    if repaired is .Some(rr) {
+                        let fixed_manifest = rr.0
+                        let ms = rr.1
+                        if ms.changed {
+                            ent.replacement = .Some(fixed_manifest)
+                            outln("AndroidManifest.xml: fake_chunks_removed=${ms.fake_chunks} fake_attributes_removed=${ms.fake_attributes}")?
+                        } else {
+                            outln("AndroidManifest.xml: clean")?
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln("warning: AndroidManifest.xml: skipped (malformed manifest)")
+                    }
+                }
+            }
+        }
+
+        if fix_res && ent.name == "resources.arsc" {
+            let raw_opt = inflate_entry_warned(
+                data,
+                ent.name,
+                ent.method,
+                ent.csize,
+                ent.usize,
+                ent.data_off,
+                MAX_ARSC_OUT,
+            )
+            if raw_opt is .Some(raw) {
+                let repaired: Option<(Vec<u8>, ResStats)> = try {
+                    .Some(fix_resource_types(raw)?)
+                } catch {
+                    Error.Msg { .. } => .None,
+                }
+                if repaired is .Some(rr) {
+                    let fixed_res = rr.0
+                    let rs = rr.1
+                    if rs.changed {
+                        ent.replacement = .Some(fixed_res)
+                        outln("resources.arsc: renamed_types=${rs.renamed}")?
+                    } else {
+                        outln("resources.arsc: clean")?
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("warning: resources.arsc: skipped (malformed resource table)")
+                }
+            }
+        }
+    }
+
+    if encrypted != 0 {
+        outln("zip: cleared fake encryption bit on $encrypted entries")?
+    }
+
+    let comment_out: Vec<u8> = if comment_has_zip_eocd(comment) {
+        std.sys.Stdio.eprintln("warning: zip archive comment contains an EOCD signature; dropping comment")
+        []
+    } else {
+        comment
+    }
+    let rebuilt = write_zip(data, entries, comment_out, strip_meta)?
+    // Publish extracted DEX files before the APK so an extraction failure does
+    // not replace the output (or an in-place input). std.sys.Fs has no remove
+    // API, so files extracted before a later failure remain (best effort).
+    if extract_requested && !extracted.is_empty() {
+        ensure_dir_recursive(extract_dir)?
+        for item in extracted {
+            let out_path = extract_out_path(extract_dir, item.0)
+            std.sys.Fs.write_atomic(out_path, item.1)?
+        }
+    }
+    std.sys.Fs.write_atomic(output, rebuilt)?
+    outln("Total: checked=$methods_checked patched_methods=$methods_patched payloads_neutralized=$payloads_fixed -> $output")?
+    if strip_meta && stripped_meta > 0 {
+        outln("note: META-INF signatures stripped; re-sign the APK before installing")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run()?
+    } catch {
+        Error.Msg { text: t } => {
+            std.sys.Stdio.eprintln("error: $t")
+            1
+        },
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("error: I/O failure: $p")
+            1
+        },
+    }
+}
+
+priv fn main_test_entry(name: str, payload: [u8]) -> ZipEntry {
+    ZipEntry {
+        name: name.clone(),
+        name_bytes: std.bytes.of_str(name),
+        version_made: 20,
+        version_needed: 20,
+        flags: 0,
+        method: 0,
+        modtime: 0,
+        moddate: 0,
+        crc: 0,
+        csize: 0,
+        usize: 0,
+        extra: [],
+        comment: [],
+        local_extra: [],
+        data_off: 0,
+        replacement: .Some(copy_vec(payload)),
+        int_attr: 0,
+        ext_attr: 0,
+    }
+}
+
+test "main usage exits two on missing args" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.clear_args()
+        assert main() == 2
+    }
+}
+
+test "main caps stored inflate output" {
+    let data = b"\x00\x01\x02\x03"
+    assert inflate_entry(data, 0, 3) is .None
+    let ok = inflate_entry(data, 0, 4)
+    assert ok.is_some()
+}
+
+test "main rejects unsafe root dex names" {
+    assert safe_root_dex_name("classes.dex")
+    assert safe_root_dex_name("classes2.dex")
+    assert safe_root_dex_name("my-class_1.dex")
+    assert !safe_root_dex_name("")
+    assert !safe_root_dex_name("..")
+    assert !safe_root_dex_name("..evil.dex")
+    assert !safe_root_dex_name("../classes.dex")
+    assert !safe_root_dex_name("sub/classes.dex")
+    assert !safe_root_dex_name("sub\\classes.dex")
+    assert !safe_root_dex_name("classes.dex.bak")
+    assert !safe_root_dex_name("classes: dex.dex")
+    let nul = std.text.from_utf8_lossy(b"classes\x00.dex")
+    assert !safe_root_dex_name(nul)
+    let ctrl = std.text.from_utf8_lossy(b"classes\x01.dex")
+    assert !safe_root_dex_name(ctrl)
+    let del = std.text.from_utf8_lossy(b"classes\x7f.dex")
+    assert !safe_root_dex_name(del)
+    let high = std.text.from_utf8_lossy(b"classes\xff.dex")
+    assert !safe_root_dex_name(high)
+}
+
+test "main counts lowercase meta signatures" {
+    assert is_stripped_meta_name("META-INF/CERT.RSA")
+    assert is_stripped_meta_name("meta-inf/cert.rsa")
+    assert is_stripped_meta_name("Meta-Inf/Cert.Dsa")
+    assert is_stripped_meta_name("meta-inf/CERT.EC")
+    assert is_stripped_meta_name("META-INF/cert.sf")
+    assert is_stripped_meta_name("meta-inf/MANIFEST.MF")
+    assert !is_stripped_meta_name("meta-inf/")
+    assert !is_stripped_meta_name("meta-inf/keep.txt")
+    assert !is_stripped_meta_name("assets/cert.rsa")
+}
+
+test "main rejects empty extract dex path" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("-i")
+        std.sys.Env.Test.push_arg("in.apk")
+        std.sys.Env.Test.push_arg("-o")
+        std.sys.Env.Test.push_arg("out.apk")
+        std.sys.Env.Test.push_arg("--extract-dex")
+        std.sys.Env.Test.push_arg("")
+        assert main() == 2
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("-i")
+        std.sys.Env.Test.push_arg("")
+        std.sys.Env.Test.push_arg("-o")
+        std.sys.Env.Test.push_arg("out.apk")
+        assert main() == 2
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("-i")
+        std.sys.Env.Test.push_arg("in.apk")
+        std.sys.Env.Test.push_arg("-o")
+        std.sys.Env.Test.push_arg("")
+        assert main() == 2
+    }
+}
+
+test "main ensure dir recursive" {
+    provide { std.sys.MemFs } {
+        ensure_dir_recursive("a//b/c")?
+        assert std.sys.Fs.exists("a/b/c")?
+        ensure_dir_recursive("a/b/c")?
+        assert std.sys.Fs.exists("a")?
+    }
+}
+
+test "main repairs duplicate manifests" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let man = test_manifest(true)
+        let expected = sanitize_manifest(man)?
+        assert expected.1.changed
+        let entries: Vec<ZipEntry> = []
+        entries.push(main_test_entry("AndroidManifest.xml", man))
+        entries.push(main_test_entry("AndroidManifest.xml", man))
+        let apk = write_zip(b"", entries, b"", false)?
+        std.sys.Fs.write("in.apk", apk)?
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("-i")
+        std.sys.Env.Test.push_arg("in.apk")
+        std.sys.Env.Test.push_arg("-o")
+        std.sys.Env.Test.push_arg("out.apk")
+        assert main() == 0
+        let out = std.sys.Fs.read("out.apk")?
+        let parsed = parse_zip(out)?
+        let got = parsed.0
+        assert got.len() == 2
+        for e in got {
+            assert e.name == "AndroidManifest.xml"
+            assert e.csize == expected.0.len()
+            assert std.bytes.eq(out[e.data_off..e.data_off + e.csize], expected.0)
+        }
+    }
+}
+
+test "main detects eocd signature in comment" {
+    assert comment_has_zip_eocd(b"hello PK\x05\x06 world")
+    assert !comment_has_zip_eocd(b"normal comment")
+    assert !comment_has_zip_eocd(b"")
+}

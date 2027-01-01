@@ -1,0 +1,5 @@
+Package {
+    name: "fgunpack"
+    version: "0.1.0"
+    entry: "fgunpack.main"
+}

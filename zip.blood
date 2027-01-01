@@ -1,0 +1,941 @@
+namespace fgunpack
+
+pub struct ZipEntry {
+    pub name: str,
+    pub name_bytes: Vec<u8>,
+    pub version_made: u16,
+    pub version_needed: u16,
+    pub flags: u16,
+    pub method: u16,
+    pub modtime: u16,
+    pub moddate: u16,
+    pub crc: u32,
+    pub csize: u64,
+    pub usize: u64,
+    pub extra: Vec<u8>,
+    pub comment: Vec<u8>,
+    pub local_extra: Vec<u8>,
+    pub data_off: u64,
+    pub replacement: Option<Vec<u8>>,
+    pub int_attr: u16,
+    pub ext_attr: u32,
+}
+
+priv const LFH_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04]
+priv const CDH_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02]
+priv const MAX_ALIGN_PADDING: u64 = 16777216
+priv const MAX_OUTPUT_GROWTH: u64 = 16777216
+
+priv fn find_eocd(d: [u8]) -> u64 fails { Error } {
+    if d.len() < 22 {
+        fail .Msg { text: "not a zip archive" }
+    }
+    let start: u64 = 0
+    if d.len() > 65557 {
+        start = d.len() - 65557
+    }
+    let i = d.len() - 22
+    let eocd: u64 = 0
+    let count: u64 = 0
+    let conflicting: u64 = 0
+    while true {
+        if d[i] == 0x50 && d[i + 1] == 0x4b && d[i + 2] == 0x05 && d[i + 3] == 0x06 {
+            let comment_len = u16_le(d, i + 20).to_u64()
+            let cd_size = u32_le(d, i + 12).to_u64()
+            let cd_offset = u32_le(d, i + 16).to_u64()
+            let entries_total = u16_le(d, i + 10).to_u64()
+            let is_zip64 = entries_total == 0xffff
+                || cd_offset == 0xffffffff
+                || cd_size == 0xffffffff
+            let ok_comment = comment_len == d.len() - (i + 22)
+            let ok_cd = is_zip64 || cd_offset + cd_size == i
+            if ok_comment && ok_cd {
+                eocd = i
+                count += 1
+            } else if !is_zip64 && ok_cd {
+                conflicting += 1
+            }
+        }
+        if i <= start {
+            break
+        }
+        i -= 1
+    }
+    if count > 1 || (count > 0 && conflicting > 0) {
+        fail .Msg { text: "ambiguous zip archive (multiple EOCD records)" }
+    }
+    if count == 0 {
+        fail .Msg { text: "not a zip archive" }
+    }
+    eocd
+}
+
+priv fn strip_extra_field(extra: [u8], field_id: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(extra.len())
+    let pos: u64 = 0
+    while pos + 4 <= extra.len() {
+        let hid = u16_le(extra, pos)
+        let hlen = u16_le(extra, pos + 2).to_u64()
+        let total = 4 + hlen
+        if pos + total > extra.len() {
+            out.push_bytes(extra[pos..])
+            pos = extra.len()
+            break
+        }
+        if hid != field_id {
+            out.push_bytes(extra[pos..pos + total])
+        }
+        pos += total
+    }
+    if pos < extra.len() {
+        out.push_bytes(extra[pos..])
+    }
+    out.into_vec()
+}
+
+priv fn align_extra(extra: [u8], offset_without_extra: u64, alignment: u64) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(extra.len() + 8)
+    out.push_bytes(extra)
+    if alignment <= 1 {
+        return out.into_vec()
+    }
+    let base = offset_without_extra + extra.len()
+    let need0 = (alignment - (base % alignment)) % alignment
+    if need0 == 0 {
+        return out.into_vec()
+    }
+    let need = if need0 < 4 { need0 + alignment } else { need0 }
+    let data_len = need - 4
+    if data_len > 0xffff {
+        fail .Msg { text: "alignment padding too large" }
+    }
+    out.push_u16_le(0xD935)
+    out.push_u16_le(data_len.to_u16())
+    for _ in 0..data_len {
+        out.push_byte(0)
+    }
+    out.into_vec()
+}
+
+pub fn parse_zip(d: [u8]) -> (Vec<ZipEntry>, Vec<u8>) fails { Error } {
+    let eocd_pos = find_eocd(d)?
+    let disk = u16_le(d, eocd_pos + 4)
+    let cd_disk = u16_le(d, eocd_pos + 6)
+    let entries_disk = u16_le(d, eocd_pos + 8).to_u64()
+    let entries_total = u16_le(d, eocd_pos + 10).to_u64()
+    let cd_size = u32_le(d, eocd_pos + 12).to_u64()
+    let cd_offset = u32_le(d, eocd_pos + 16).to_u64()
+    let comment_len = u16_le(d, eocd_pos + 20).to_u64()
+    if disk != 0 || cd_disk != 0 {
+        fail .Msg { text: "multi-disk archive not supported" }
+    }
+    if entries_total == 0xffff
+        || entries_disk == 0xffff
+        || cd_offset == 0xffffffff
+        || cd_size == 0xffffffff
+    {
+        fail .Msg { text: "zip64 archive requires fallback" }
+    }
+    if entries_disk != entries_total {
+        fail .Msg { text: "invalid central directory entry count" }
+    }
+    if cd_offset + cd_size > d.len() {
+        fail .Msg { text: "invalid central directory" }
+    }
+    if comment_len + 22 > d.len() - eocd_pos {
+        fail .Msg { text: "invalid zip comment length" }
+    }
+
+    let entries: Vec<ZipEntry> = []
+    let seen_lfh: Set<u64> = Set.new<u64>()
+    let total_csize: u64 = 0
+    let pos = cd_offset
+    let cd_end = cd_offset + cd_size
+    for _ in 0..entries_total {
+        if pos + 46 > cd_end || !bytes_eq(d, pos, CDH_SIG) {
+            fail .Msg { text: "invalid central directory entry" }
+        }
+        let version_made = u16_le(d, pos + 4)
+        let version_needed = u16_le(d, pos + 6)
+        let flags = u16_le(d, pos + 8)
+        let method = u16_le(d, pos + 10)
+        let modtime = u16_le(d, pos + 12)
+        let moddate = u16_le(d, pos + 14)
+        let crc = u32_le(d, pos + 16)
+        let csize = u32_le(d, pos + 20).to_u64()
+        let usize = u32_le(d, pos + 24).to_u64()
+        let fnlen = u16_le(d, pos + 28).to_u64()
+        let extralen = u16_le(d, pos + 30).to_u64()
+        let commentlen = u16_le(d, pos + 32).to_u64()
+        let int_attr = u16_le(d, pos + 36)
+        let ext_attr = u32_le(d, pos + 38)
+        let lfh_offset = u32_le(d, pos + 42).to_u64()
+        if csize == 0xffffffff || usize == 0xffffffff || lfh_offset == 0xffffffff {
+            fail .Msg { text: "zip64 archive requires fallback" }
+        }
+        let name_start = pos + 46
+        let extra_start = name_start + fnlen
+        let comment_start = extra_start + extralen
+        if comment_start + commentlen > cd_end {
+            fail .Msg { text: "invalid central directory entry size" }
+        }
+        let name_bytes = copy_vec(d[name_start..extra_start])
+        let name = std.text.from_utf8_lossy(name_bytes)
+        let extra = copy_vec(d[extra_start..comment_start])
+        let comment = copy_vec(d[comment_start..comment_start + commentlen])
+
+        if seen_lfh.contains(lfh_offset) {
+            fail .Msg { text: "duplicate local header reference" }
+        }
+        seen_lfh.insert(lfh_offset)
+        if lfh_offset + 30 > d.len() || !bytes_eq(d, lfh_offset, LFH_SIG) {
+            fail .Msg { text: "invalid local file header" }
+        }
+        let lfh_fnlen = u16_le(d, lfh_offset + 26).to_u64()
+        let lfh_extralen = u16_le(d, lfh_offset + 28).to_u64()
+        if lfh_fnlen != fnlen {
+            fail .Msg { text: "local header name mismatch" }
+        }
+        let lfh_name_start = lfh_offset + 30
+        if lfh_name_start + lfh_fnlen > d.len() {
+            fail .Msg { text: "truncated local header name" }
+        }
+        if !bytes_eq(d, lfh_name_start, name_bytes) {
+            fail .Msg { text: "local header name mismatch" }
+        }
+        let lfh_extra_start = lfh_name_start + lfh_fnlen
+        let lfh_extra_end = lfh_extra_start + lfh_extralen
+        if lfh_extra_end > d.len() {
+            fail .Msg { text: "truncated local header extra" }
+        }
+        let local_extra = copy_vec(d[lfh_extra_start..lfh_extra_end])
+        let data_off = lfh_extra_end
+        if data_off + csize > d.len() {
+            fail .Msg { text: "truncated entry data" }
+        }
+        total_csize += csize
+        if total_csize > d.len() {
+            fail .Msg { text: "overlapping entry data" }
+        }
+
+        entries.push(ZipEntry {
+            name,
+            name_bytes,
+            version_made,
+            version_needed,
+            flags,
+            method,
+            modtime,
+            moddate,
+            crc,
+            csize,
+            usize,
+            extra,
+            comment,
+            local_extra,
+            data_off,
+            replacement: .None,
+            int_attr,
+            ext_attr,
+        })
+        pos = comment_start + commentlen
+    }
+    if pos != cd_end {
+        fail .Msg { text: "invalid central directory entry count" }
+    }
+    let comment = copy_vec(d[eocd_pos + 22..eocd_pos + 22 + comment_len])
+    (entries, comment)
+}
+
+pub fn write_zip(data: [u8], entries: Vec<ZipEntry>, comment: [u8], strip_meta: bool) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 128)
+    let central = std.bytes.Bytes.with_capacity(entries.len() * 64)
+    let count: u64 = 0
+    let align_padding: u64 = 0
+    let growth_limit = data.len() + MAX_OUTPUT_GROWTH
+    for ent in entries {
+        let lower = std.text.ascii_lower_str(ent.name)
+        let skip = strip_meta
+            && lower.starts_with("meta-inf/")
+            && (lower.ends_with(".rsa")
+                || lower.ends_with(".dsa")
+                || lower.ends_with(".ec")
+                || lower.ends_with(".sf")
+                || lower.ends_with(".mf"))
+        if !skip {
+            let flags_out: u16 = ent.flags & 0xfff6
+            let method = ent.method
+            let crc: u32 = ent.crc
+            let csize: u64 = ent.csize
+            let usize: u64 = ent.usize
+            let comp: Vec<u8> = []
+            if ent.replacement is .Some(payload) {
+                let new_usize = payload.len()
+                let new_crc = std.hash.crc32(payload)
+                if method == 0 {
+                    crc = new_crc
+                    csize = new_usize
+                    usize = new_usize
+                } else if method == 8 {
+                    comp = std.compress.deflate.deflate_level(payload, 9)
+                    crc = new_crc
+                    csize = comp.len()
+                    usize = new_usize
+                } else {
+                    fail .Msg { text: "unsupported compression method" }
+                }
+            } else {
+                if ent.data_off > data.len() {
+                    fail .Msg { text: "entry data out of bounds" }
+                }
+                if csize > data.len() - ent.data_off {
+                    fail .Msg { text: "entry data out of bounds" }
+                }
+            }
+
+            if ent.name_bytes.len() > 0xffff || ent.extra.len() > 0xffff || ent.comment.len() > 0xffff {
+                fail .Msg { text: "zip64 not supported" }
+            }
+            if csize > 0xffffffff || usize > 0xffffffff {
+                fail .Msg { text: "zip64 not supported" }
+            }
+
+            let stripped = strip_extra_field(ent.local_extra, 0xD935)
+            let stripped_len = stripped.len()
+            let offset_without_extra = out.len() + 30 + ent.name_bytes.len()
+            let local_extra: Vec<u8> = []
+            let local_base_len: u64 = 0
+            if method == 0 {
+                let alignment: u64 = if ent.name.ends_with(".so") { 4096 } else { 4 }
+                let aligned = align_extra(stripped, offset_without_extra, alignment)?
+                if aligned.len() > 0xffff {
+                    local_extra = align_extra(b"", offset_without_extra, alignment)?
+                    local_base_len = 0
+                } else {
+                    local_extra = aligned
+                    local_base_len = stripped_len
+                }
+            } else {
+                local_extra = stripped
+                local_base_len = stripped_len
+            }
+            if local_extra.len() > 0xffff {
+                fail .Msg { text: "local extra too large after alignment" }
+            }
+            if local_extra.len() > local_base_len {
+                align_padding += local_extra.len() - local_base_len
+            }
+            if align_padding > MAX_ALIGN_PADDING {
+                fail .Msg { text: "alignment padding exceeds limit" }
+            }
+
+            let new_lfh_offset = out.len()
+            if new_lfh_offset > 0xffffffff {
+                fail .Msg { text: "zip64 not supported" }
+            }
+            out.push_u32_le(0x04034B50)
+            out.push_u16_le(ent.version_needed)
+            out.push_u16_le(flags_out)
+            out.push_u16_le(method)
+            out.push_u16_le(ent.modtime)
+            out.push_u16_le(ent.moddate)
+            out.push_u32_le(crc)
+            out.push_u32_le(csize.to_u32())
+            out.push_u32_le(usize.to_u32())
+            out.push_u16_le(ent.name_bytes.len().to_u16())
+            out.push_u16_le(local_extra.len().to_u16())
+            out.push_bytes(ent.name_bytes)
+            out.push_bytes(local_extra)
+            if ent.replacement is .Some(payload) {
+                if method == 0 {
+                    out.push_bytes(payload)
+                } else {
+                    out.push_bytes(comp)
+                }
+            } else {
+                out.push_bytes(data[ent.data_off..ent.data_off + csize])
+            }
+            if out.len() > growth_limit {
+                fail .Msg { text: "output size exceeds limit" }
+            }
+
+            central.push_u32_le(0x02014B50)
+            central.push_u16_le(ent.version_made)
+            central.push_u16_le(ent.version_needed)
+            central.push_u16_le(flags_out)
+            central.push_u16_le(method)
+            central.push_u16_le(ent.modtime)
+            central.push_u16_le(ent.moddate)
+            central.push_u32_le(crc)
+            central.push_u32_le(csize.to_u32())
+            central.push_u32_le(usize.to_u32())
+            central.push_u16_le(ent.name_bytes.len().to_u16())
+            central.push_u16_le(ent.extra.len().to_u16())
+            central.push_u16_le(ent.comment.len().to_u16())
+            central.push_u16_le(0)
+            central.push_u16_le(ent.int_attr)
+            central.push_u32_le(ent.ext_attr)
+            central.push_u32_le(new_lfh_offset.to_u32())
+            central.push_bytes(ent.name_bytes)
+            central.push_bytes(ent.extra)
+            central.push_bytes(ent.comment)
+            count += 1
+        }
+    }
+    if count > 0xffff {
+        fail .Msg { text: "zip64 not supported" }
+    }
+    let cd_offset = out.len()
+    if cd_offset > 0xffffffff {
+        fail .Msg { text: "zip64 not supported" }
+    }
+    let cd_size = central.len()
+    if cd_size > 0xffffffff || comment.len() > 0xffff {
+        fail .Msg { text: "zip64 not supported" }
+    }
+    if cd_offset + cd_size + 22 + comment.len() > growth_limit {
+        fail .Msg { text: "output size exceeds limit" }
+    }
+    out.push_bytes(central)
+    out.push_u32_le(0x06054B50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(comment.len().to_u16())
+    out.push_bytes(comment)
+    out.into_vec()
+}
+
+priv fn zip_synthetic_entry(name: str, flags: u16) -> ZipEntry {
+    let nb = std.bytes.of_str(name)
+    ZipEntry {
+        name: name.clone(),
+        name_bytes: nb,
+        version_made: 20,
+        version_needed: 20,
+        flags,
+        method: 0,
+        modtime: 0,
+        moddate: 0,
+        crc: 0,
+        csize: 0,
+        usize: 0,
+        extra: [],
+        comment: [],
+        local_extra: [],
+        data_off: 0,
+        replacement: .None,
+        int_attr: 0,
+        ext_attr: 0,
+    }
+}
+
+test "zip strip extra field" {
+    let ex = std.bytes.Bytes.new()
+    ex.push_u16_le(0xD935)
+    ex.push_u16_le(4)
+    ex.push_bytes(b"\x00\x00\x00\x00")
+    ex.push_u16_le(1)
+    ex.push_u16_le(2)
+    ex.push_bytes(b"\xaa\xbb")
+    let s = strip_extra_field(ex, 0xD935)
+    assert s.len() == 6
+    assert u16_le(s, 0) == 1
+    assert u16_le(s, 2) == 2
+    assert s[4] == 0xaa
+    assert s[5] == 0xbb
+}
+
+test "zip strip extra field keeps truncated tail" {
+    let ex = std.bytes.Bytes.new()
+    ex.push_u16_le(9)
+    ex.push_u16_le(10)
+    ex.push_bytes(b"\x01\x02")
+    let s = strip_extra_field(ex, 0xD935)
+    assert s.len() == 6
+    assert u16_le(s, 0) == 9
+}
+
+test "zip align extra" {
+    let a = align_extra(b"", 1, 4)?
+    assert a.len() == 7
+    assert u16_le(a, 0) == 0xD935
+    assert u16_le(a, 2) == 3
+    assert a[4] == 0 && a[5] == 0 && a[6] == 0
+
+    let b = align_extra(b"", 0, 4096)?
+    assert b.len() == 0
+
+    let c = align_extra(b"", 4090, 4096)?
+    assert c.len() == 6
+    assert u16_le(c, 0) == 0xD935
+    assert u16_le(c, 2) == 2
+    assert c[4] == 0 && c[5] == 0
+}
+
+test "zip empty archive roundtrip" {
+    let empty_zip = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let (entries, comment) = parse_zip(empty_zip)?
+    assert entries.len() == 0
+    assert comment.len() == 0
+    let out = write_zip(empty_zip, entries, comment, false)?
+    assert out.len() == 22
+    let (entries2, comment2) = parse_zip(out)?
+    assert entries2.len() == 0
+    assert comment2.len() == 0
+}
+
+test "zip stored entry roundtrip" {
+    let payload = b"hi"
+    let crc = std.hash.crc32(payload)
+    let z = std.bytes.Bytes.with_capacity(128)
+    z.push_u32_le(0x04034B50)
+    z.push_u16_le(20)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u32_le(crc)
+    z.push_u32_le(2)
+    z.push_u32_le(2)
+    z.push_u16_le(5)
+    z.push_u16_le(0)
+    z.push_bytes(b"a.txt")
+    z.push_bytes(payload)
+    let cd_offset = z.len()
+    z.push_u32_le(0x02014B50)
+    z.push_u16_le(20)
+    z.push_u16_le(20)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u32_le(crc)
+    z.push_u32_le(2)
+    z.push_u32_le(2)
+    z.push_u16_le(5)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u32_le(0)
+    z.push_u32_le(0)
+    z.push_bytes(b"a.txt")
+    let cd_size = z.len() - cd_offset
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(1)
+    z.push_u16_le(1)
+    z.push_u32_le(cd_size.to_u32())
+    z.push_u32_le(cd_offset.to_u32())
+    z.push_u16_le(0)
+    let raw = z.into_vec()
+
+    let (entries, comment) = parse_zip(raw)?
+    assert entries.len() == 1
+    let ent = entries[0]
+    assert ent.name == "a.txt"
+    assert ent.method == 0
+    assert ent.crc == crc
+    assert ent.csize == 2
+    assert ent.usize == 2
+    assert ent.replacement is .None
+    assert bytes_eq(raw, ent.data_off, payload)
+
+    let out = write_zip(raw, entries, comment, false)?
+    let (entries2, comment2) = parse_zip(out)?
+    assert entries2.len() == 1
+    let ent2 = entries2[0]
+    assert ent2.name == "a.txt"
+    assert ent2.method == 0
+    assert ent2.crc == crc
+    assert ent2.csize == 2
+    assert ent2.usize == 2
+    assert ent2.data_off % 4 == 0
+    assert comment2.len() == 0
+    assert bytes_eq(out, ent2.data_off, payload)
+}
+
+test "zip flag clearing and meta stripping" {
+    let entries: Vec<ZipEntry> = []
+    entries.push(zip_synthetic_entry("META-INF/CERT.RSA", 0x0000))
+    entries.push(zip_synthetic_entry("META-INF/CERT.DSA", 0x0000))
+    entries.push(zip_synthetic_entry("META-INF/CERT.EC", 0x0000))
+    entries.push(zip_synthetic_entry("META-INF/CERT.SF", 0x0000))
+    entries.push(zip_synthetic_entry("META-INF/MANIFEST.MF", 0x0000))
+    entries.push(zip_synthetic_entry("META-INF/keep.txt", 0x0000))
+    entries.push(zip_synthetic_entry("classes.dex", 0x0809))
+    entries.push(zip_synthetic_entry("lib/x.so", 0x0001))
+    let out = write_zip(b"", entries, b"", true)?
+    let (parsed, _) = parse_zip(out)?
+    assert parsed.len() == 3
+    let names: Vec<str> = []
+    for e in parsed {
+        names.push(e.name.clone())
+        assert (e.flags & 0x0001) == 0
+        assert (e.flags & 0x0008) == 0
+    }
+    assert names[0] == "META-INF/keep.txt"
+    assert names[1] == "classes.dex"
+    assert names[2] == "lib/x.so"
+    assert parsed[1].flags == 0x0800
+    assert parsed[2].flags == 0
+}
+
+test "zip replacement recomputes payload" {
+    let payload = b"hello world"
+    let entries: Vec<ZipEntry> = []
+    let mut_entry = zip_synthetic_entry("data.bin", 0x0009)
+    entries.push(ZipEntry { replacement: .Some(std.bytes.of_str("hello world")), ..mut_entry })
+    let out = write_zip(b"", entries, b"", false)?
+    let (parsed, _) = parse_zip(out)?
+    assert parsed.len() == 1
+    let e = parsed[0]
+    assert e.csize == 11
+    assert e.usize == 11
+    assert e.flags == 0
+    assert e.crc == std.hash.crc32(payload)
+    assert bytes_eq(out, e.data_off, payload)
+}
+
+test "zip rejects zip64" {
+    let z = std.bytes.Bytes.new()
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0xffff)
+    z.push_u16_le(0xffff)
+    z.push_u32_le(0)
+    z.push_u32_le(0)
+    z.push_u16_le(0)
+    let raw = z.into_vec()
+    let r = try parse_zip(raw)
+    assert r.is_err()
+}
+
+priv fn zip_test_lfh(mut z: std.bytes.Bytes, name: str, crc: u32, csize: u32, usize: u32) -> () {
+    let nb = std.bytes.of_str(name)
+    z.push_u32_le(0x04034B50)
+    z.push_u16_le(20)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u32_le(crc)
+    z.push_u32_le(csize)
+    z.push_u32_le(usize)
+    z.push_u16_le(nb.len().to_u16())
+    z.push_u16_le(0)
+    z.push_bytes(nb)
+}
+
+priv fn zip_test_cdh(mut z: std.bytes.Bytes, name: str, crc: u32, csize: u32, usize: u32, lfh_offset: u32) -> () {
+    let nb = std.bytes.of_str(name)
+    z.push_u32_le(0x02014B50)
+    z.push_u16_le(20)
+    z.push_u16_le(20)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u32_le(crc)
+    z.push_u32_le(csize)
+    z.push_u32_le(usize)
+    z.push_u16_le(nb.len().to_u16())
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u32_le(0)
+    z.push_u32_le(lfh_offset)
+    z.push_bytes(nb)
+}
+
+priv fn zip_test_single(name: str, payload: [u8], comment: [u8]) -> Vec<u8> {
+    let crc = std.hash.crc32(payload)
+    let size = payload.len().to_u32()
+    let z = std.bytes.Bytes.with_capacity(256)
+    zip_test_lfh(mut z, name, crc, size, size)
+    z.push_bytes(payload)
+    let cd_offset = z.len()
+    zip_test_cdh(mut z, name, crc, size, size, 0)
+    let cd_size = z.len() - cd_offset
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(1)
+    z.push_u16_le(1)
+    z.push_u32_le(cd_size.to_u32())
+    z.push_u32_le(cd_offset.to_u32())
+    z.push_u16_le(comment.len().to_u16())
+    z.push_bytes(comment)
+    z.into_vec()
+}
+
+test "zip eocd inside comment" {
+    let comment = std.bytes.Bytes.new()
+    comment.push_u32_le(0x06054B50)
+    for _ in 0..18 {
+        comment.push_byte(0)
+    }
+    comment.push_u32_le(0xdeadbeef)
+    let comment_bytes = comment.into_vec()
+    let raw = zip_test_single("a.txt", b"hi", comment_bytes)
+    let (entries, parsed_comment) = parse_zip(raw)?
+    assert entries.len() == 1
+    assert entries[0].name == "a.txt"
+    assert parsed_comment.len() == comment_bytes.len()
+    assert bytes_eq(parsed_comment, 0, comment_bytes)
+}
+
+test "zip eocd zeros inside comment" {
+    let comment = std.bytes.Bytes.new()
+    comment.push_u32_le(0x06054B50)
+    for _ in 0..18 {
+        comment.push_byte(0)
+    }
+    let comment_bytes = comment.into_vec()
+    let raw = zip_test_single("a.txt", b"hi", comment_bytes)
+    let (entries, parsed_comment) = parse_zip(raw)?
+    assert entries.len() == 1
+    assert entries[0].name == "a.txt"
+    assert parsed_comment.len() == comment_bytes.len()
+    assert bytes_eq(parsed_comment, 0, comment_bytes)
+}
+
+test "zip rejects trailing garbage" {
+    let raw = zip_test_single("a.txt", b"hi", b"")
+    let bad = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    bad.push_bytes(raw)
+    bad.push_bytes(b"GARBAGE!")
+    let r = try parse_zip(bad.into_vec())
+    assert r.is_err()
+}
+
+test "zip rejects duplicate local header reference" {
+    let crc = std.hash.crc32(b"hi")
+    let z = std.bytes.Bytes.with_capacity(256)
+    zip_test_lfh(mut z, "a.txt", crc, 2, 2)
+    z.push_bytes(b"hi")
+    let cd_offset = z.len()
+    zip_test_cdh(mut z, "a.txt", crc, 2, 2, 0)
+    zip_test_cdh(mut z, "b.txt", crc, 2, 2, 0)
+    let cd_size = z.len() - cd_offset
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(2)
+    z.push_u16_le(2)
+    z.push_u32_le(cd_size.to_u32())
+    z.push_u32_le(cd_offset.to_u32())
+    z.push_u16_le(0)
+    let r = try parse_zip(z.into_vec())
+    assert r.is_err()
+}
+
+test "zip rejects cumulative csize above input size" {
+    let z = std.bytes.Bytes.with_capacity(512)
+    zip_test_lfh(mut z, "a.txt", 0, 200, 200)
+    zip_test_lfh(mut z, "b.txt", 0, 200, 200)
+    zip_test_lfh(mut z, "c.txt", 0, 200, 200)
+    assert z.len() == 105
+    for _ in 0..200 {
+        z.push_byte(0)
+    }
+    let cd_offset = z.len()
+    zip_test_cdh(mut z, "a.txt", 0, 200, 200, 0)
+    zip_test_cdh(mut z, "b.txt", 0, 200, 200, 35)
+    zip_test_cdh(mut z, "c.txt", 0, 200, 200, 70)
+    let cd_size = z.len() - cd_offset
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(3)
+    z.push_u16_le(3)
+    z.push_u32_le(cd_size.to_u32())
+    z.push_u32_le(cd_offset.to_u32())
+    z.push_u16_le(0)
+    let r = try parse_zip(z.into_vec())
+    assert r.is_err()
+}
+
+test "zip strip extra field preserves trailing bytes" {
+    let ex = std.bytes.Bytes.new()
+    ex.push_u16_le(1)
+    ex.push_u16_le(2)
+    ex.push_bytes(b"\x01\x02")
+    ex.push_bytes(b"\xaa\xbb")
+    let s = strip_extra_field(ex, 0xD935)
+    assert s.len() == 8
+    assert u16_le(s, 0) == 1
+    assert u16_le(s, 2) == 2
+    assert s[4] == 1
+    assert s[5] == 2
+    assert s[6] == 0xaa
+    assert s[7] == 0xbb
+}
+
+test "zip strips lowercase meta-inf" {
+    let entries: Vec<ZipEntry> = []
+    entries.push(zip_synthetic_entry("meta-inf/cert.rsa", 0x0000))
+    entries.push(zip_synthetic_entry("Meta-Inf/Cert.SF", 0x0000))
+    entries.push(zip_synthetic_entry("meta-inf/keep.txt", 0x0000))
+    entries.push(zip_synthetic_entry("classes.dex", 0x0000))
+    let out = write_zip(b"", entries, b"", true)?
+    let (parsed, _) = parse_zip(out)?
+    assert parsed.len() == 2
+    assert parsed[0].name == "meta-inf/keep.txt"
+    assert parsed[1].name == "classes.dex"
+}
+
+test "zip rejects multi-disk archive" {
+    let z = std.bytes.Bytes.new()
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(1)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u32_le(0)
+    z.push_u32_le(0)
+    z.push_u16_le(0)
+    let r = try parse_zip(z.into_vec())
+    assert r.is_err()
+}
+
+priv fn zip_parse_err_text(raw: [u8]) -> str {
+    let text = ""
+    try {
+        let _ = parse_zip(raw)?
+    } catch {
+        Error.Msg { text: t } => { text = t.clone() },
+    }
+    text
+}
+
+test "zip rejects ambiguous nested eocd" {
+    let crc = std.hash.crc32(b"hello")
+    let fake_cd = std.bytes.Bytes.with_capacity(64)
+    zip_test_cdh(mut fake_cd, "a.txt", crc, 5, 5, 0)
+    let fake_cd_len = fake_cd.len()
+
+    let z = std.bytes.Bytes.with_capacity(256)
+    zip_test_lfh(mut z, "a.txt", crc, 5, 5)
+    z.push_bytes(b"hello")
+    let cd_offset = z.len()
+    zip_test_cdh(mut z, "a.txt", crc, 5, 5, 0)
+    let cd_size = z.len() - cd_offset
+    let fake_cd_offset = z.len() + 22
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(1)
+    z.push_u16_le(1)
+    z.push_u32_le(cd_size.to_u32())
+    z.push_u32_le(cd_offset.to_u32())
+    z.push_u16_le((fake_cd_len + 22).to_u16())
+    z.push_bytes(fake_cd)
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(1)
+    z.push_u16_le(1)
+    z.push_u32_le(fake_cd_len.to_u32())
+    z.push_u32_le(fake_cd_offset.to_u32())
+    z.push_u16_le(0)
+    let err = zip_parse_err_text(z.into_vec())
+    assert err.contains("ambiguous")
+}
+
+test "zip rejects excessive alignment padding" {
+    let entries: Vec<ZipEntry> = []
+    for _ in 0..5000 {
+        entries.push(zip_synthetic_entry("x.so", 0x0000))
+    }
+    let data = std.bytes.Bytes.zeroed(200000).into_vec()
+    let err = try {
+        let _ = write_zip(data, entries, b"", false)?
+        ""
+    } catch {
+        Error.Msg { text } => text.clone(),
+    }
+    assert err.contains("alignment")
+}
+
+test "zip aligns stored shared libraries" {
+    let entries: Vec<ZipEntry> = []
+    entries.push(zip_synthetic_entry("lib/arm64-v8a/a.so", 0x0000))
+    entries.push(zip_synthetic_entry("lib/armeabi-v7a/a.so", 0x0000))
+    entries.push(zip_synthetic_entry("lib/x86_64/b.so", 0x0000))
+    let out = write_zip(b"", entries, b"", false)?
+    let (parsed, _) = parse_zip(out)?
+    assert parsed.len() == 3
+    for e in parsed {
+        assert e.data_off % 4096 == 0
+    }
+}
+
+test "zip drops local extra when alignment would overflow" {
+    let extra = std.bytes.Bytes.zeroed(65535).into_vec()
+    let entries: Vec<ZipEntry> = []
+    let base = zip_synthetic_entry("a.txt", 0x0000)
+    entries.push(ZipEntry { local_extra: extra, ..base })
+    let out = write_zip(b"", entries, b"", false)?
+    let (parsed, _) = parse_zip(out)?
+    assert parsed.len() == 1
+    assert parsed[0].data_off % 4 == 0
+    assert parsed[0].local_extra.len() == 5
+}
+
+test "zip rejects local header name mismatch" {
+    let crc = std.hash.crc32(b"hello")
+    let z = std.bytes.Bytes.with_capacity(160)
+    zip_test_lfh(mut z, "a.txt", crc, 5, 5)
+    z.push_bytes(b"hello")
+    let cd_offset = z.len()
+    zip_test_cdh(mut z, "classes.dex", crc, 5, 5, 0)
+    let cd_size = z.len() - cd_offset
+    z.push_u32_le(0x06054B50)
+    z.push_u16_le(0)
+    z.push_u16_le(0)
+    z.push_u16_le(1)
+    z.push_u16_le(1)
+    z.push_u32_le(cd_size.to_u32())
+    z.push_u32_le(cd_offset.to_u32())
+    z.push_u16_le(0)
+    let err = zip_parse_err_text(z.into_vec())
+    assert err == "local header name mismatch"
+}
+
+test "zip rejects zip64 sentinel variants" {
+    let base = zip_test_single("a.txt", b"hi", b"")
+    let eocd = base.len() - 22
+    let cd = 30 + 5 + 2
+
+    let entries_case = base.clone()
+    entries_case.put_u16_le(eocd + 10, 0xffff)
+    assert zip_parse_err_text(entries_case).contains("zip64")
+
+    let cdoff_case = base.clone()
+    cdoff_case.put_u32_le(eocd + 16, 0xffffffff)
+    assert zip_parse_err_text(cdoff_case).contains("zip64")
+
+    let cdsize_case = base.clone()
+    cdsize_case.put_u32_le(eocd + 12, 0xffffffff)
+    assert zip_parse_err_text(cdsize_case).contains("zip64")
+
+    let csize_case = base.clone()
+    csize_case.put_u32_le(cd + 20, 0xffffffff)
+    assert zip_parse_err_text(csize_case).contains("zip64")
+
+    let usize_case = base.clone()
+    usize_case.put_u32_le(cd + 24, 0xffffffff)
+    assert zip_parse_err_text(usize_case).contains("zip64")
+
+    let lfh_case = base.clone()
+    lfh_case.put_u32_le(cd + 42, 0xffffffff)
+    assert zip_parse_err_text(lfh_case).contains("zip64")
+}

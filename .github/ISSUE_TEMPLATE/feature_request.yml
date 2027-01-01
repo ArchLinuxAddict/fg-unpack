@@ -1,0 +1,64 @@
+name: Feature request
+description: Suggest an improvement or new capability for fg-unpack
+title: '[Feature]: '
+labels: [enhancement]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. Describe the problem and the desired behavior. Please do not include sensitive or private APKs, DEX files, or keys in this issue.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What are you trying to do, and what currently blocks or annoys you?
+      placeholder: fg-unpack currently ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI option, or output change you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have tried.
+    validations:
+      required: false
+
+  - type: textarea
+    id: apk_context
+    attributes:
+      label: APKEditor / protection context
+      description: |
+        If the request relates to a specific APKEditor protection layer or command output, include the APKEditor command, dex-level, and observed APK/DEX statistics. Do not attach sensitive files.
+      placeholder: APKEditor p -dex-level 1 ..., ManifestConfuser / TableConfuser, dex count, ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example input or expected output
+      description: A minimal synthetic example, command line, or output layout that illustrates the request.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I have not attached sensitive, private, or third-party protected APKs, DEX files, or keys.
+          required: true

@@ -1,0 +1,51 @@
+# Blood build cache and build outputs
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/fgunpack
+/fg-unpack
+dist/
+out/
+build/
+target/
+
+# Local environment and signing material
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+*.aab
+
+# APK/DEX artifacts, fixtures, oracle outputs, and logs
+*.apk
+*.dex
+*.idsig
+*.jar
+*.log
+fixtures/
+oracle/
+
+# Temporary, benchmark, and verification outputs
+tmp/
+.tmp/
+verify/
+verify-out/
+*.tmp
+
+# Scripting and editor noise
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
