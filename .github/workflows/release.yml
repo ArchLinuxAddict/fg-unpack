@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
@@ -86,7 +86,7 @@ jobs:
           fi
 
       - name: Cache Blood toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.blood
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
@@ -123,7 +123,7 @@ jobs:
         run: blood test
 
       - name: Cache Android NDK ${{ env.ANDROID_NDK_VERSION }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/fg-unpack-ndk/${{ env.ANDROID_NDK_VERSION }}
           key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
@@ -315,7 +315,7 @@ jobs:
           cat dist/SHA256SUMS.txt
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fg-unpack-release
           path: |
@@ -333,13 +333,13 @@ jobs:
       contents: write
     steps:
       - name: Checkout release notes
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
       - name: Download workflow artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: fg-unpack-release
           path: dist
