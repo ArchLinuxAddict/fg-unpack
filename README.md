@@ -63,25 +63,78 @@ Byte-level artifact and repair rules are in [docs/formats.md](docs/formats.md).
 
 ## Installation
 
-### Prebuilt binary
+### Prebuilt binaries
 
 Release builds are published on the
-[GitHub Releases](https://github.com/ArchLinuxAddict/fg-unpack/releases) page as
-`fg-unpack-linux-x86_64` with `SHA256SUMS.txt`; CI uploads the same Linux x86-64 artifact. The
-release workflow validates that a `vX.Y.Z` tag matches `package.blood` before building.
+[GitHub Releases](https://github.com/ArchLinuxAddict/fg-unpack/releases) page (v0.1.0 and
+future `v*` releases). Each release includes:
+
+| Asset | Platform | Requirements |
+| --- | --- | --- |
+| `fg-unpack-linux-x86_64` | Linux x86-64 | glibc 2.27+, Haswell/Zen or newer CPU; built against Ubuntu 24.04 |
+| `fg-unpack-android-arm64` | Android arm64 (Termux or native) | Android 9+ (API 28+), arm64/aarch64 device |
+| `SHA256SUMS.txt` | Checksums for all release assets | Verify with `sha256sum -c --ignore-missing SHA256SUMS.txt` |
+
+Release bodies are generated from `RELEASE_NOTES.md` and include Termux instructions. The
+release workflow validates that a `vX.Y.Z` tag matches `package.blood` before building both
+release assets.
+
+Linux x86-64 usage:
 
 ```sh
-sha256sum -c SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 chmod +x fg-unpack-linux-x86_64
 ./fg-unpack-linux-x86_64 --help
 ```
 
-The prebuilt binary targets Ubuntu 24.04 x86-64. For other platforms, build from source.
+The prebuilt Linux binary targets Ubuntu 24.04 x86-64. For other platforms, build from
+source or use the Android arm64 asset below.
+
+### Android / Termux (arm64)
+
+`fg-unpack-android-arm64` is a directly usable Android ARM64 binary and runs on arm64 Android
+phones in Termux with no root, no proot, and no glibc. It is an ELF 64-bit LSB PIE executable
+for ARM aarch64 (Android 9+/API 28+, interpreter `/system/bin/linker64`), dynamically linked
+only to Android's own `libdl.so` and `libc.so`, and stripped. It is built with
+`BLOOD_CPU=generic` for broad arm64 device compatibility.
+
+1. Install Termux from [F-Droid](https://f-droid.org/en/packages/com.termux/) or GitHub, not
+   the outdated Play Store build.
+2. Download `fg-unpack-android-arm64` from
+   [Releases](https://github.com/ArchLinuxAddict/fg-unpack/releases/latest/download/fg-unpack-android-arm64)
+   and run it:
+
+   ```sh
+   termux-setup-storage
+   cd ~/storage/downloads
+   curl -LO https://github.com/ArchLinuxAddict/fg-unpack/releases/latest/download/fg-unpack-android-arm64
+   chmod +x fg-unpack-android-arm64
+   ./fg-unpack-android-arm64 -i protected.apk -o unpacked.apk
+   ```
+
+   You can also download the binary with a browser or file manager into `Downloads` instead
+   of using `curl`. `termux-setup-storage` grants Termux access to shared storage. The binary
+   has no package dependencies, so no `pkg install` is needed; install `curl` with
+   `pkg install curl` only if it is missing.
+
+3. Input and output paths may point directly at shared storage, and `--extract-dex` also works
+   with phone paths:
+
+   ```sh
+   ./fg-unpack-android-arm64 -i ~/storage/downloads/protected.apk \
+       -o ~/storage/downloads/unpacked.apk \
+       --extract-dex ~/storage/downloads/fixed-dex/
+   ```
+
+Requirements: an arm64/aarch64 device and Android 9+ (API 28+). 32-bit arm (`armeabi-v7a`) and
+x86 devices are not supported; use the host Linux binary elsewhere. The output APK is unsigned
+and must be re-signed before installing.
 
 ### Build from source
 
 Requirements: **Blood 0.0.30** and **Clang 16+** (Blood compiles to native code through
-Clang). The tested platform is Linux x86-64.
+Clang). The tested platform is Linux x86-64; Android arm64 can be cross-compiled with the
+Android NDK (API 28+).
 
 Install Blood from the official repository (https://github.com/anomalyco/blood), pinning the
 version:
@@ -102,6 +155,16 @@ blood build fgunpack.main --release -o fg-unpack
 ```
 
 For a development build, use `blood build fgunpack.main --dev -o fg-unpack` or `make dev`.
+
+Android arm64 cross-build (Android NDK API 28+, tested with NDK r27d):
+
+```sh
+ANDROID_NDK_HOME=/path/to/ndk BLOOD_CPU=generic \
+    blood build fgunpack.main --release --target android-arm64 -o fg-unpack-android-arm64
+```
+
+The resulting binary is 473,704 bytes (Linux x86-64 release remains 496,208 bytes). See
+[CONTRIBUTING.md](CONTRIBUTING.md#android-cross-build) for prerequisites and release steps.
 
 ## Usage
 
@@ -255,7 +318,7 @@ run is ~1.18 GB/s input. The development-time Python reference was originally re
 | [`zip.blood`](zip.blood) | Strict ZIP parser/writer, flag clearing, alignment, META-INF stripping |
 | [`package.blood`](package.blood) | Package manifest (`fgunpack` 0.1.0, entry `fgunpack.main`) |
 | [`scripts/`](scripts/) | `verify.sh`, `integration.sh`, `benchmark.sh`, `create-fixtures.sh` |
-| [`.github/workflows/`](.github/workflows/) | CI (`ci.yml`) and release (`release.yml`; validates tag vs `package.blood` and publishes `fg-unpack-linux-x86_64` + `SHA256SUMS.txt`) |
+| [`.github/workflows/`](.github/workflows/) | CI (`ci.yml`) and release (`release.yml`; validates tag vs `package.blood` and publishes `fg-unpack-linux-x86_64`, `fg-unpack-android-arm64`, and `SHA256SUMS.txt`) |
 | [`docs/`](docs/) | [Architecture](docs/architecture.md), [formats](docs/formats.md), [verification](docs/verification.md), [performance](docs/performance.md) |
 | [`Makefile`](Makefile) | Convenience targets for build and checks |
 

@@ -13,6 +13,7 @@ layout, coding conventions, tests, and the quality gate.
 | APKEditor 1.4.9 (`APKEditor.jar`) | Creating integration fixtures | Optional; not needed for `make verify` |
 | apktool 3.0.3, baksmali 3.0.3, `zipalign` | Integration validation | Optional; missing tools are reported as `SKIP` |
 | jadx 1.5.7 | Integration validation | Optional; set `SKIP_JADX=1` to disable |
+| Android NDK (API 28+) | Cross-building `fg-unpack-android-arm64` | Optional; tested with NDK r27d, set `ANDROID_NDK_HOME` |
 
 Install Blood and put it on `PATH`, pinning the version:
 
@@ -22,8 +23,10 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version   # expect blood 0.0.30
 ```
 
-Linux x86-64 with Clang 16+ is the tested platform. Blood also supports other targets, but
-CI and the documented verification results cover Linux x86-64 only.
+Linux x86-64 with Clang 16+ is the primary tested platform, and CI and the documented
+verification results cover Linux x86-64. Blood also supports cross-compiling
+`--target android-arm64` (`aarch64-unknown-linux-android28`) with the Android NDK (API 28+);
+the release workflow builds and publishes both the Linux x86-64 and Android arm64 assets.
 
 ## Repository layout
 
@@ -39,7 +42,7 @@ CI and the documented verification results cover Linux x86-64 only.
 | `scripts/integration.sh` | Fixture-based integration harness and tool validation |
 | `scripts/benchmark.sh` | Warm-cache timing and peak-RSS benchmark |
 | `scripts/create-fixtures.sh` | Wrapper around APKEditor for producing protected fixtures |
-| `Makefile` | Convenience targets: `build`, `dev`, `check`, `lint`, `test`, `verify`, `integration`, `benchmark`, `clean` |
+| `Makefile` | Convenience targets: `build`, `dev`, `check`, `lint`, `test`, `verify`, `integration`, `benchmark`, `clean` (a `build-android` target may wrap the NDK cross-build) |
 | `docs/` | Architecture, format reference, verification, and performance documentation |
 
 The source files are the API: keep functions small and reuse existing helpers instead of
@@ -60,6 +63,25 @@ make build          # release binary at ./fg-unpack
 
 `make dev` builds a debug binary with the same output path. Blood build caches and generated
 artifacts (`.blood/`, `dist/`, `out/`) are ignored by git.
+
+### Android cross-build
+
+Cross-compiling the Android arm64 release binary requires the Android NDK (API 28+) with
+`ANDROID_NDK_HOME` pointing at the NDK installation and `BLOOD_CPU=generic` for broad arm64
+device compatibility (tested locally with NDK r27d):
+
+```sh
+ANDROID_NDK_HOME=/path/to/ndk BLOOD_CPU=generic \
+    blood build fgunpack.main --release --target android-arm64 -o fg-unpack-android-arm64
+```
+
+The command may be wrapped by a `make build-android` convenience target; the direct `blood
+build` invocation above is the canonical form. The output is an ELF 64-bit LSB PIE executable
+for ARM aarch64 with interpreter `/system/bin/linker64`, linked only to Android's `libdl.so`
+and `libc.so`, targeting Android 9+ (API 28+). It runs directly in Termux on arm64 devices
+with no root, proot, or glibc. The release size is 473,704 bytes (the host Linux x86-64
+release remains 496,208 bytes). CI validates the Android asset's ELF format, interpreter, and
+dynamic dependencies; it does not execute the binary on a device.
 
 ## Coding guidelines
 
@@ -197,8 +219,21 @@ or installs Clang 16+, installs the pinned Blood 0.0.30 toolchain, verifies the 
 runs `blood check`, `blood lint`, `blood test`, a release build, and CLI smoke tests (`--help`
 exits 0, no arguments exits 2, missing input exits 1) on Ubuntu 24.04. The release workflow
 validates that a `vX.Y.Z` (or prerelease) tag matches `package.blood`, builds
-`fg-unpack-linux-x86_64`, smoke-tests it, creates `SHA256SUMS.txt`, and publishes the release
-assets.
+`fg-unpack-linux-x86_64`, smoke-tests it, builds `fg-unpack-android-arm64` with the Android
+NDK, creates `SHA256SUMS.txt` covering both assets, and publishes the release assets with
+notes from `RELEASE_NOTES.md`.
+
+## Releases
+
+1. Update `package.blood` and `CHANGELOG.md`, and update `RELEASE_NOTES.md`; the release body
+   is taken from `RELEASE_NOTES.md` and includes Termux instructions.
+2. Optionally verify the Android cross-build locally with the NDK command in
+   [Android cross-build](#android-cross-build).
+3. Tag the release with `vX.Y.Z` matching the version in `package.blood` and push the tag.
+   Prerelease tags (`vX.Y.Z-<suffix>`) are accepted.
+4. The release workflow runs the checks, builds `fg-unpack-linux-x86_64` and
+   `fg-unpack-android-arm64`, smoke-tests the host binary, generates `SHA256SUMS.txt`, and
+   publishes the GitHub Release with both binaries and the checksum file.
 
 Do not weaken or skip the quality gate in a pull request. If a tool is unavailable
 locally, note which checks were skipped and why.

@@ -7,7 +7,9 @@ measured results for version 0.1.0.
 ## Methodology
 
 - **Binary**: release build of `fgunpack.main` (`blood build fgunpack.main --release -o fg-unpack`),
-  **496,208 bytes**, standalone executable on Linux x86-64.
+  **496,208 bytes**, standalone executable on Linux x86-64. The Android arm64 release asset
+  (`--target android-arm64`, `BLOOD_CPU=generic`) is **473,704 bytes**. All benchmarks below
+  were run with the host Linux x86-64 binary; phone performance was not benchmarked.
 - **Warm cache**: input files, the binary, and the filesystem page cache were warm before
   measurement. Each measurement runs the CLI as a subprocess with a fresh output path
   (`-i <fixture> -o <temp output>`), so process startup, input read, repair, and output write
@@ -64,11 +66,14 @@ exits 0 with `RESULT: PASS`.
 | OS / kernel | CachyOS, Linux 7.3.9-1-cachyos, x86-64 |
 | Blood | 0.0.30 (`#b47e811c`, store vintage `#0a10e4f8`) |
 | Clang | 23.1.7 (project minimum is 16+) |
-| Binary | 496,208 bytes, release profile |
+| Binary | 496,208 bytes, release profile (Android arm64 asset: 473,704 bytes) |
 | Timing harness | `scripts/benchmark.sh` (Python wrapper + `resource.getrusage`) |
 
 Results are from one desktop-class x86-64 machine and are intended as a comparison baseline,
-not a guarantee for other hardware or load conditions.
+not a guarantee for other hardware or load conditions. The Android arm64 binary is
+cross-compiled with `BLOOD_CPU=generic` for broad arm64 device compatibility (Android NDK
+API 28+, tested with NDK r27d); its runtime performance on Android phones or Termux has not
+been benchmarked, and the table below does not apply to it quantitatively.
 
 ## Results
 
@@ -174,8 +179,9 @@ interpreter objects and per-instruction Python loops.
 5. **No external tooling.** The binary performs all parsing, compression, hashing, and file
    writing in-process using Blood `std`; there are no subprocesses, temporary directories, or
    library copies.
-6. **Native compilation.** Blood compiles the program ahead-of-time via Clang to a ~496 KB
-   standalone executable with no JVM, Python runtime, or interpreter startup cost. The 0.62 ms
+6. **Native compilation.** Blood compiles the program ahead-of-time via Clang to a standalone
+   executable with no JVM, Python runtime, or interpreter startup cost (496,208 bytes for
+   Linux x86-64; 473,704 bytes for the generic-CPU Android arm64 cross-build). The 0.62 ms
    raw-DEX run shows the near-floor cost of launching a small native process.
 7. **Minimal I/O.** One read of the input and one atomic write of the output; no temporary
    extraction of APK contents unless `--extract-dex` is requested, and extracted DEX files are

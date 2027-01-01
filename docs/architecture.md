@@ -347,4 +347,6 @@ The package depends only on `std` modules available in Blood 0.0.30:
 - `std.os.args`, `std.bytes`, `std.text`
 
 There are no package dependencies and no generated code. The release build is a
-496,208-byte standalone executable on Linux x86-64.
+496,208-byte standalone executable on Linux x86-64; the Android arm64 release asset
+(`--target android-arm64`, `BLOOD_CPU=generic`, API 28+) is 473,704 bytes and links only to
+Android's `libdl.so` and `libc.so`.

@@ -55,12 +55,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scripts: `scripts/verify.sh` (fast quality gate), `scripts/integration.sh` (external
   fixture harness), `scripts/benchmark.sh` (timing/RSS with input validation), and
   `scripts/create-fixtures.sh`.
+- Android/Termux arm64 release asset: `fg-unpack-android-arm64` is a directly usable
+  Android ARM64 PIE binary (API 28+, interpreter `/system/bin/linker64`, linked only to
+  `libdl.so` and `libc.so`, stripped, 473,704 bytes) produced with
+  `BLOOD_CPU=generic blood build fgunpack.main --release --target android-arm64`. It runs
+  directly in Termux on arm64 Android phones with no root, proot, or glibc; the host
+  `fg-unpack-linux-x86_64` binary remains 496,208 bytes.
+- Release assets now include `fg-unpack-linux-x86_64`, `fg-unpack-android-arm64`, and
+  `SHA256SUMS.txt`; release notes are sourced from `RELEASE_NOTES.md` and include Termux
+  download and usage instructions.
 - CI workflow (`ci.yml`) running shell syntax checks, Clang 16+ verification, pinned Blood
   0.0.30 installation/version check, `blood check`, `blood lint`, `blood test`, release build,
   and CLI smoke tests on Linux x86-64. Release workflow (`release.yml`) validates `vX.Y.Z`
-  (including prerelease) tags against `package.blood`, runs the same checks, publishes
-  `fg-unpack-linux-x86_64` and `SHA256SUMS.txt`, and uses read/write-scoped jobs with
-  `persist-credentials: false`.
+  (including prerelease) tags against `package.blood`, runs the same checks, builds both
+  `fg-unpack-linux-x86_64` and `fg-unpack-android-arm64`, publishes both assets and
+  `SHA256SUMS.txt`, and uses read/write-scoped jobs with `persist-credentials: false`.
 
 ### Security
 
@@ -139,6 +148,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (~177k payloads/s median); `clean_copy.apk` 10.9 ms / 10.4 ms / 24.0 MiB; raw 18 KB DEX
   0.62 ms / 0.57 ms / 12.1 MiB. Timings vary with machine load; see
   [docs/performance.md](docs/performance.md).
+- Android arm64 cross-build verified locally with Android NDK r27d: 473,704-byte ELF 64-bit
+  LSB PIE executable, ARM aarch64, interpreter `/system/bin/linker64`, dynamically linked
+  only to `libdl.so` and `libc.so`, stripped. CI validates the asset format and dependencies
+  without executing it on a device.
 
 [Unreleased]: https://github.com/ArchLinuxAddict/fg-unpack/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/ArchLinuxAddict/fg-unpack/releases/tag/v0.1.0

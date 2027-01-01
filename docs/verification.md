@@ -84,7 +84,8 @@ skipped, one per fixture. Use `STRICT_INTEGRATION=1` to fail if any check was sk
 ## Recorded results
 
 Recorded on 2027-01-01 with Blood 0.0.30 (`#b47e811c`, store vintage `#0a10e4f8`), Clang
-23.1.7, Linux x86-64, the release binary (496,208 bytes), and the fixtures listed below:
+23.1.7, Linux x86-64, the release binary (496,208 bytes), and the fixtures listed below.
+Android arm64 cross-build checks used Android NDK r27d:
 
 | Check | Result |
 | --- | --- |
@@ -102,6 +103,7 @@ Recorded on 2027-01-01 with Blood 0.0.30 (`#b47e811c`, store vintage `#0a10e4f8`
 | jadx 1.5.7 | Single-DEX fixtures exit 0; multidex fixture exit 3 with 637 errors (known upstream; see below) |
 | In-place run | Exit 0, output non-empty, zipalign and apktool pass |
 | Malformed DEX | Exit 1, no output file created |
+| Android arm64 cross-build (local, NDK r27d) | 473,704-byte ELF 64-bit LSB PIE ARM aarch64, interpreter `/system/bin/linker64`, only `libdl.so` and `libc.so`, stripped |
 
 Validation tool versions used: apktool 3.0.3, baksmali 3.0.3, jadx 1.5.7, Android SDK
 `zipalign`, APKEditor 1.4.9.
@@ -109,6 +111,39 @@ Validation tool versions used: apktool 3.0.3, baksmali 3.0.3, jadx 1.5.7, Androi
 `blood test` output at v0.1.0 reports `picked=65 executed=<n> passed=65 failed=0 skipped=0
 refused=0 cached=<m>`; the recorded run reported `executed=4 cached=61` (executed/cached
 counts vary with Blood's build cache). Test counts are 8 + 13 + 12 + 10 + 22 = 65.
+
+### Release asset validation
+
+Each `v*` release publishes three assets: `fg-unpack-linux-x86_64` (host Linux x86-64),
+`fg-unpack-android-arm64` (Android arm64, API 28+), and `SHA256SUMS.txt` (checksums for both
+binaries). Release bodies are generated from `RELEASE_NOTES.md` and include Termux
+instructions.
+
+The automated checks do not execute the Android binary on a device:
+
+| Asset | Automated validation | Local verification |
+| --- | --- | --- |
+| `fg-unpack-linux-x86_64` | `--help` exits 0, no arguments exits 2, missing input exits 1; 496,208 bytes on the recorded build | Benchmarks and integration runs on Linux x86-64 |
+| `fg-unpack-android-arm64` | ELF format and dependency validation only | Cross-built with Android NDK r27d (`ANDROID_NDK_HOME`, `BLOOD_CPU=generic`, `--target android-arm64`); Termux usage tested manually on arm64 Android |
+| `SHA256SUMS.txt` | Checksums cover both release binaries | `sha256sum -c --ignore-missing SHA256SUMS.txt` |
+
+The local Android arm64 build was inspected as an ELF 64-bit LSB PIE executable for ARM
+aarch64, interpreter `/system/bin/linker64`, Android 9+ (API 28+) target
+(`aarch64-unknown-linux-android28`), dynamically linked only to `libdl.so` and `libc.so`,
+stripped, 473,704 bytes. CI has no Android device or emulator; device execution and performance
+on phone hardware are not part of the automated verification.
+
+Termux usage verification notes:
+
+- Install Termux from F-Droid or GitHub, not the outdated Play Store build.
+- `termux-setup-storage` is required before accessing shared storage such as
+  `~/storage/downloads`; the binary itself needs no `pkg install` dependencies (`pkg install
+  curl` only if `curl` is missing).
+- Download `fg-unpack-android-arm64` directly from Releases (or copy it into `Downloads` via a
+  browser/file manager), run `chmod +x fg-unpack-android-arm64`, then invoke it with
+  `~/storage/downloads/...` input, output, and `--extract-dex` paths.
+- Requires an arm64/aarch64 device and Android 9+ (API 28+); 32-bit arm and x86 devices are
+  not supported. The output APK is unsigned and must be re-signed before installing.
 
 ### jadx known-upstream note
 

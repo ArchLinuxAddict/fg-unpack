@@ -9,6 +9,7 @@
 *.obj
 /fgunpack
 /fg-unpack
+/fg-unpack-android-arm64
 dist/
 out/
 build/

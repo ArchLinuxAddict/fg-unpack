@@ -3,7 +3,7 @@
 This repository is a Blood package (`package.blood` + `*.blood`) implementing
 `fg-unpack`, a native CLI that repairs APKs protected by
 `APKEditor p -dex-level 1` and can unpack raw DEX files. Target toolchain:
-Blood 0.0.30 on Linux x86-64 with Clang 16+.
+Blood 0.0.30 on Linux x86-64 with Clang 16+ (cross-builds to Android arm64 API 28+ with the Android NDK).
 
 ## Layout
 
@@ -27,6 +27,7 @@ blood lint                  # lint (make lint)
 blood test                  # unit tests (make test)
 blood test -k axml          # run a subset by name filter
 blood build fgunpack.main --release -o fg-unpack   # make build
+ANDROID_NDK_HOME=/path/to/ndk BLOOD_CPU=generic blood build fgunpack.main --release --target android-arm64 -o fg-unpack-android-arm64  # make build-android
 scripts/verify.sh           # check + lint + test + release build + CLI smoke (make verify)
 scripts/integration.sh      # external-fixture harness (make integration)
 scripts/benchmark.sh        # timing/RSS benchmark (make benchmark)

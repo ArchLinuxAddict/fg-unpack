@@ -16,6 +16,7 @@ concurrency:
 
 env:
   BLOOD_VERSION: 0.0.30
+  ANDROID_NDK_VERSION: 27.0.12077973
   # Pinned to the Blood v0.0.30 release commit; update together with BLOOD_VERSION.
   BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh
 
@@ -119,5 +120,231 @@ jobs:
         with:
           name: fg-unpack-linux-x86_64
           path: fg-unpack
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Android arm64 cross-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure Clang 16+
+        shell: bash
+        run: |
+          set -euo pipefail
+          need_install=1
+          if command -v clang >/dev/null 2>&1; then
+            clang_major="$(clang -dumpversion | cut -d. -f1)"
+            if [ "${clang_major:-0}" -ge 16 ] 2>/dev/null; then
+              need_install=0
+            fi
+          fi
+          if [ "$need_install" -eq 1 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version | head -n 1
+          clang_major="$(clang -dumpversion | cut -d. -f1)"
+          if [ "${clang_major:-0}" -lt 16 ] 2>/dev/null; then
+            echo "::error::Clang 16+ is required, found ${clang_major:-unknown}"
+            exit 1
+          fi
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="$(mktemp "${RUNNER_TEMP:-/tmp}/blood-install.XXXXXX.sh")"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "${BLOOD_INSTALLER_URL}" \
+            -o "$installer"
+          sh "$installer" --version "${BLOOD_VERSION}"
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+
+      - name: Show and verify Blood version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_output="$(blood --version)"
+          echo "$version_output"
+          if [[ "$version_output" != *"${BLOOD_VERSION}"* ]]; then
+            echo "::error::Expected Blood ${BLOOD_VERSION}, got: ${version_output}"
+            exit 1
+          fi
+
+      - name: Cache Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/fg-unpack-ndk/${{ env.ANDROID_NDK_VERSION }}
+          key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Set up Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_version="${ANDROID_NDK_VERSION}"
+          cache_root="${HOME}/.cache/fg-unpack-ndk"
+          cache_ndk="${cache_root}/${ndk_version}"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          ndk_clang() {
+            local dir="$1" candidate
+            for candidate in "$dir"/toolchains/llvm/prebuilt/*/bin/clang; do
+              if [ -x "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+          ndk_usable() {
+            local dir="${1:-}" clang
+            if [ -z "$dir" ] || [ ! -d "$dir" ] || [ ! -f "$dir/source.properties" ]; then
+              return 1
+            fi
+            clang="$(ndk_clang "$dir")" || return 1
+            [ -n "$clang" ]
+          }
+
+          ndk=""
+          if ndk_usable "${ANDROID_NDK_HOME:-}"; then
+            ndk="${ANDROID_NDK_HOME}"
+            echo "Using existing ANDROID_NDK_HOME: ${ndk}"
+          elif ndk_usable "${cache_ndk}"; then
+            ndk="${cache_ndk}"
+            echo "Using cached Android NDK: ${ndk}"
+          elif ndk_usable "${sdk_root}/ndk/${ndk_version}"; then
+            ndk="${sdk_root}/ndk/${ndk_version}"
+            echo "Using existing SDK Android NDK: ${ndk}"
+          else
+            sdkmanager="${SDKMANAGER:-}"
+            if [ -z "${sdkmanager}" ] || [ ! -x "${sdkmanager}" ]; then
+              sdkmanager=""
+              if command -v sdkmanager >/dev/null 2>&1; then
+                sdkmanager="$(command -v sdkmanager)"
+              else
+                for candidate in \
+                  "${sdk_root}/cmdline-tools/latest/bin/sdkmanager" \
+                  "${sdk_root}/cmdline-tools/bin/sdkmanager" \
+                  "${sdk_root}/tools/bin/sdkmanager"; do
+                  if [ -x "${candidate}" ]; then
+                    sdkmanager="${candidate}"
+                    break
+                  fi
+                done
+              fi
+            fi
+            if [ -z "${sdkmanager}" ] || [ ! -x "${sdkmanager}" ]; then
+              echo "::error::sdkmanager not found in PATH or under ${sdk_root}; cannot install Android NDK ${ndk_version}" >&2
+              exit 1
+            fi
+            echo "Installing Android NDK ${ndk_version} via ${sdkmanager}"
+            { yes || true; } | "${sdkmanager}" --sdk_root="${sdk_root}" --licenses >/dev/null 2>&1 || true
+            "${sdkmanager}" --sdk_root="${sdk_root}" --install "ndk;${ndk_version}"
+            installed="${sdk_root}/ndk/${ndk_version}"
+            if ! ndk_usable "${installed}"; then
+              echo "::error::Android NDK ${ndk_version} is missing or lacks clang at ${installed}" >&2
+              exit 1
+            fi
+            mkdir -p "${cache_root}"
+            rm -rf "${cache_ndk}"
+            cp -a "${installed}" "${cache_ndk}"
+            ndk="${cache_ndk}"
+          fi
+
+          clang="$(ndk_clang "${ndk}")"
+          echo "ANDROID_NDK_HOME=${ndk}"
+          echo "NDK clang: ${clang}"
+          "${clang}" --version | head -n 1
+          {
+            echo "ANDROID_NDK_HOME=${ndk}"
+            echo "ANDROID_NDK_ROOT=${ndk}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Build Android arm64 release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            echo "::error::ANDROID_NDK_HOME is not set" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          ANDROID_NDK_HOME="$ANDROID_NDK_HOME" BLOOD_CPU=generic blood build fgunpack.main --release --target android-arm64 -o dist/fg-unpack-android-arm64
+
+      - name: Validate Android arm64 binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/fg-unpack-android-arm64"
+          if [ ! -s "$bin" ]; then
+            echo "::error::Missing or empty Android binary: $bin" >&2
+            exit 1
+          fi
+          if ! command -v file >/dev/null 2>&1 || ! command -v readelf >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends file binutils
+          fi
+          magic="$(od -An -tx1 -N4 "$bin" | tr -d ' \n')"
+          echo "ELF magic: ${magic}"
+          if [ "${magic}" != "7f454c46" ]; then
+            echo "::error::Android binary does not start with ELF magic" >&2
+            exit 1
+          fi
+          file_output="$(file "$bin")"
+          echo "$file_output"
+          if [[ "$file_output" != *"ELF 64-bit"* || "$file_output" != *"ARM aarch64"* || "$file_output" != *"Android"* ]]; then
+            echo "::error::Android binary is not an ELF 64-bit ARM aarch64 Android executable" >&2
+            exit 1
+          fi
+          program_headers="$(readelf -l "$bin")"
+          if ! grep -Fq '/system/bin/linker64' <<< "$program_headers"; then
+            echo "::error::Android binary interpreter is not /system/bin/linker64" >&2
+            exit 1
+          fi
+          needed="$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+          if [ -z "$needed" ]; then
+            echo "::error::Android binary has no DT_NEEDED entries" >&2
+            exit 1
+          fi
+          echo "NEEDED libraries:"
+          printf '%s\n' "$needed"
+          has_libc=0
+          while IFS= read -r lib; do
+            [ -n "$lib" ] || continue
+            case "$lib" in
+              libc.so)
+                has_libc=1
+                ;;
+              libc.so|libdl.so|libm.so)
+                ;;
+              *)
+                echo "::error::Unexpected Android DT_NEEDED library: $lib" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$needed"
+          if [ "$has_libc" -ne 1 ]; then
+            echo "::error::Android binary does not link libc.so" >&2
+            exit 1
+          fi
+
+      - name: Upload Android arm64 binary
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fg-unpack-android-arm64
+          path: dist/fg-unpack-android-arm64
           if-no-files-found: error
           retention-days: 7
