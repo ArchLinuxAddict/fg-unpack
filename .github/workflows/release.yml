@@ -249,8 +249,13 @@ jobs:
           fi
           file_output="$(file "$bin")"
           echo "$file_output"
-          if [[ "$file_output" != *"ELF 64-bit"* || "$file_output" != *"ARM aarch64"* || "$file_output" != *"Android"* ]]; then
-            echo "::error::Android binary is not an ELF 64-bit ARM aarch64 Android executable" >&2
+          if [[ "$file_output" != *"ELF 64-bit"* || "$file_output" != *"ARM aarch64"* ]]; then
+            echo "::error::Android binary is not an ELF 64-bit ARM aarch64 executable" >&2
+            exit 1
+          fi
+          elf_header="$(readelf -h "$bin")"
+          if ! grep -Eq 'Class:[[:space:]]+ELF64' <<< "$elf_header" || ! grep -Eq 'Machine:[[:space:]]+AArch64' <<< "$elf_header"; then
+            echo "::error::Android binary ELF header is not ELF64 AArch64" >&2
             exit 1
           fi
           program_headers="$(readelf -l "$bin")"
